@@ -2,28 +2,20 @@ package parser
 
 import (
 	"fmt"
-	"github.com/go-yaaf/yaaf-code-gen/model"
 	"go/ast"
+	"reflect"
 	"strconv"
 	"strings"
+
+	"github.com/go-yaaf/yaaf-code-gen/model"
 )
 
-// process enum type
-func (p *FileParser) processEnumType(ti *model.TypeInfo, decl *ast.GenDecl) error {
-	if len(decl.Specs) < 1 {
-		return fmt.Errorf("no specs found")
+// processEnumType processes an @Enum type declaration.
+func (p *FileParser) processEnumType(ti *model.TypeInfo, spec *ast.TypeSpec) error {
+	if spec == nil {
+		return fmt.Errorf("nil type spec")
 	}
 
-	switch spec := decl.Specs[0].(type) {
-	case *ast.TypeSpec:
-		break
-	case *ast.ImportSpec:
-		return nil
-	default:
-		return fmt.Errorf("unknown spec type %T", spec)
-	}
-
-	// At this point, it is known that spec is of type ast.TypeSpec
 	ei := model.NewEnumInfo(ti.Name)
 	ei.TsName = ti.TsName
 	ei.PackageFullName = ti.PackageFullName
@@ -31,10 +23,16 @@ func (p *FileParser) processEnumType(ti *model.TypeInfo, decl *ast.GenDecl) erro
 	ei.Docs = ti.Docs
 	ei.TableName = ti.TableName
 
-	spec, _ := decl.Specs[0].(*ast.TypeSpec)
-
 	if ident, ok := spec.Type.(*ast.Ident); ok {
 		ei.Type = ident.Name
+	}
+
+	// Attach any enum values parsed before this enum declaration.
+	if pending, ok := p.pendingEnumValues[ei.Name]; ok {
+		for _, val := range pending {
+			ei.AddValue(val)
+		}
+		delete(p.pendingEnumValues, ei.Name)
 	}
 
 	// Add enum to package
@@ -42,68 +40,78 @@ func (p *FileParser) processEnumType(ti *model.TypeInfo, decl *ast.GenDecl) erro
 	return nil
 }
 
-// process enum values
-func (p *FileParser) processEnumValues(ti *model.TypeInfo, decl *ast.GenDecl) error {
-
-	// Get the enum (table name)
-	enm := p.Model.GetEnum(ti.TableName)
-	if enm == nil {
-		return fmt.Errorf("enum %s not found", ti.TableName)
+// processEnumValues processes an @EnumValuesFor struct declaration.
+func (p *FileParser) processEnumValues(ti *model.TypeInfo, spec *ast.TypeSpec) error {
+	if spec == nil {
+		return fmt.Errorf("nil type spec")
 	}
-	if len(decl.Specs) < 1 {
-		return fmt.Errorf("no specs found")
-	}
-	spec, ok := decl.Specs[0].(*ast.TypeSpec)
+	structType, ok := spec.Type.(*ast.StructType)
 	if !ok {
-		return fmt.Errorf("enum spec type %T not supported", spec)
+		return fmt.Errorf("enum values spec %s must be a struct, got %T", spec.Name.Name, spec.Type)
 	}
-	for _, fld := range spec.Type.(*ast.StructType).Fields.List {
+	if structType.Fields == nil {
+		return nil
+	}
+
+	enm := p.Model.GetEnum(ti.TableName)
+	for _, fld := range structType.Fields.List {
+		if len(fld.Names) == 0 || fld.Tag == nil {
+			continue
+		}
 		ev := model.NewEnumValueInfo(fld.Names[0].Name)
-		if err := p.processEnumValueComments(ev, fld.Doc, fld.Comment); err != nil {
-			continue
-		}
-		if fld.Tag == nil {
-			continue
-		}
+		p.processEnumValueComments(ev, fld.Doc, fld.Comment)
 		if err := p.processEnumValueTags(ev, fld.Tag.Value); err != nil {
 			continue
 		}
-		enm.AddValue(ev)
-	}
-	return nil
-}
-
-// Extract tag value from comment with tag
-func (p *FileParser) processEnumValueComments(evi *model.EnumValueInfo, groups ...*ast.CommentGroup) error {
-	// collect all comments
-	list := make([]*ast.Comment, 0)
-	for _, group := range groups {
-		if group != nil {
-			list = append(list, group.List...)
+		if enm != nil {
+			enm.AddValue(ev)
+		} else {
+			p.pendingEnumValues[ti.TableName] = append(p.pendingEnumValues[ti.TableName], ev)
 		}
 	}
-
-	// process comments
-	for _, comment := range list {
-		doc := strings.Replace(comment.Text, "//", "", -1)
-		evi.Docs = append(evi.Docs, strings.TrimSpace(doc))
-	}
 	return nil
 }
 
-// Extract tag value from comment with tag
-func (p *FileParser) processEnumValueTags(evi *model.EnumValueInfo, tag string) error {
-	value := strings.Replace(tag, "`", "", -1)
-	value = strings.TrimSpace(value)
-	idx := strings.Index(value, "value:")
-	if idx == -1 {
-		return fmt.Errorf("enum value tags has no value")
+// Extract documentation comments for an enum value.
+func (p *FileParser) processEnumValueComments(evi *model.EnumValueInfo, groups ...*ast.CommentGroup) {
+	for _, group := range groups {
+		if group == nil {
+			continue
+		}
+		for _, comment := range group.List {
+			if doc := p.trimComment(comment.Text); len(doc) > 0 {
+				evi.Docs = append(evi.Docs, doc)
+			}
+		}
 	}
-	str := strings.Replace(value[idx+6:], "\"", "", -1)
-	if num, err := strconv.Atoi(str); err == nil {
+}
+
+// Extract numeric value from struct tag (e.g. `value:"1"` or `value:"1" label:"Active"`).
+func (p *FileParser) processEnumValueTags(evi *model.EnumValueInfo, tag string) error {
+	raw := strings.TrimSpace(strings.Trim(tag, "`"))
+	if valStr := reflect.StructTag(raw).Get("value"); valStr != "" {
+		num, err := strconv.Atoi(strings.TrimSpace(valStr))
+		if err != nil {
+			return fmt.Errorf("enum value tag %q is not a valid integer: %w", valStr, err)
+		}
 		evi.Value = num
 		return nil
-	} else {
-		return fmt.Errorf("enum value tags has no valid value")
 	}
+
+	// Fallback for unquoted tags like `value:1`.
+	idx := strings.Index(raw, "value:")
+	if idx == -1 {
+		return fmt.Errorf("enum value tag has no value")
+	}
+	rest := strings.TrimSpace(raw[idx+len("value:"):])
+	if space := strings.IndexAny(rest, " \t"); space >= 0 {
+		rest = rest[:space]
+	}
+	rest = strings.Trim(rest, `"`)
+	num, err := strconv.Atoi(rest)
+	if err != nil {
+		return fmt.Errorf("enum value tag has no valid value: %w", err)
+	}
+	evi.Value = num
+	return nil
 }

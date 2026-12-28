@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
+
+const maxGenericDepth = 64
 
 type genericsParser struct {
 	input string
@@ -26,7 +29,7 @@ func (p *genericsParser) peek() rune {
 	if p.eof() {
 		return 0
 	}
-	r, _ := runeAt(p.input, p.pos)
+	r, _ := utf8.DecodeRuneInString(p.input[p.pos:])
 	return r
 }
 
@@ -34,21 +37,14 @@ func (p *genericsParser) next() rune {
 	if p.eof() {
 		return 0
 	}
-	r, size := runeAt(p.input, p.pos)
+	r, size := utf8.DecodeRuneInString(p.input[p.pos:])
 	p.pos += size
 	return r
 }
 
-func (p *genericsParser) remaining() string {
-	if p.eof() {
-		return ""
-	}
-	return p.input[p.pos:]
-}
-
 func (p *genericsParser) skipSpaces() {
 	for !p.eof() {
-		r, size := runeAt(p.input, p.pos)
+		r, size := utf8.DecodeRuneInString(p.input[p.pos:])
 		if !unicode.IsSpace(r) {
 			return
 		}
@@ -57,7 +53,11 @@ func (p *genericsParser) skipSpaces() {
 }
 
 // parseType := identifier [ "<" type { "," type } ">" ]
-func (p *genericsParser) parseType() (*TypeNode, error) {
+func (p *genericsParser) parseType(depth int) (*TypeNode, error) {
+	if depth > maxGenericDepth {
+		return nil, fmt.Errorf("maximum generic nesting depth (%d) exceeded", maxGenericDepth)
+	}
+
 	p.skipSpaces()
 	name, err := p.parseIdentifier()
 	if err != nil {
@@ -83,7 +83,7 @@ func (p *genericsParser) parseType() (*TypeNode, error) {
 	p.skipSpaces()
 
 	for {
-		arg, err := p.parseType()
+		arg, err := p.parseType(depth + 1)
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +115,7 @@ func (p *genericsParser) parseIdentifier() (string, error) {
 	p.skipSpaces()
 	start := p.pos
 	for !p.eof() {
-		r, size := runeAt(p.input, p.pos)
+		r, size := utf8.DecodeRuneInString(p.input[p.pos:])
 		if unicode.IsSpace(r) || strings.ContainsRune("<>,", r) {
 			break
 		}
@@ -125,29 +125,4 @@ func (p *genericsParser) parseIdentifier() (string, error) {
 		return "", fmt.Errorf("expected identifier at position %d", p.pos)
 	}
 	return p.input[start:p.pos], nil
-}
-
-func runeAt(s string, i int) (rune, int) {
-	if i >= len(s) {
-		return 0, 0
-	}
-	r, size := rune(s[i]), 1
-	if r >= 0x80 {
-		// fall back to proper rune decoding
-		r, size = utf8DecodeRuneInString(s[i:])
-	}
-	return r, size
-}
-
-// minimal utf8 decoding (we could also just use utf8.DecodeRuneInString from "unicode/utf8")
-func utf8DecodeRuneInString(s string) (rune, int) {
-	// In real code, just use utf8.DecodeRuneInString.
-	// Here we keep it explicit.
-	for i := 1; i <= len(s); i++ {
-		r := []rune(s[:i])
-		if len(r) == 1 {
-			return r[0], i
-		}
-	}
-	return rune(s[0]), 1
 }

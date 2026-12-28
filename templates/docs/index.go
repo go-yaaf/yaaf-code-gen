@@ -48,7 +48,7 @@ const INDEX_TMPL = `
 				<h3 class="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">{{.Name}}</h3>
 				<ul class="space-y-1 text-sm">
 				{{range .List}}
-                    <a href="service_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a>
+                    <li><a href="service_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a></li>
 				{{end}}
 				</ul>
 			{{end}}
@@ -123,7 +123,7 @@ const INDEX_TMPL = `
             <section id="errors" class="scroll-mt-16">
                 <h2 class="text-xl font-bold text-white mb-4">Errors</h2>
                 <p class="text-slate-300 leading-relaxed mb-4">
-                    Al errors repesented by the error response object in the return body in addition to the HTTP code: 500
+                    All errors are represented by the error response object in the return body in addition to the HTTP code: 500
                 </p>
                 <pre class="bg-slate-900 border border-slate-800 rounded-lg p-4 font-mono text-xs text-emerald-400 overflow-x-auto">
 {

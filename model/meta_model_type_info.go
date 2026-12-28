@@ -1,5 +1,7 @@
 package model
 
+import "slices"
+
 // region Type Info structure ------------------------------------------------------------------------------------------
 
 // TypeInfo type information
@@ -38,9 +40,15 @@ func (t *TypeInfo) AddHeader(header string) {
 func (t *TypeInfo) GetAliasOrName() string {
 	if len(t.Alias) > 0 {
 		return t.Alias
-	} else {
-		return t.TsName
 	}
+	return t.TsName
+}
+
+func (t TypeInfo) clone() TypeInfo {
+	cloned := t
+	cloned.Docs = slices.Clone(t.Docs)
+	cloned.Headers = slices.Clone(t.Headers)
+	return cloned
 }
 
 // endregion

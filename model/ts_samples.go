@@ -3,7 +3,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 
 	"github.com/go-yaaf/yaaf-common/entity"
@@ -30,17 +30,21 @@ func (o *jsonObject) add(k string, v any) {
 
 // buildClass builds a value tree for a class. seen guards against reference cycles.
 func buildClass(m *MetaModel, c *ClassInfo, seen map[string]bool) any {
-	if c == nil || len(c.Fields) == 0 || seen[c.Name] {
+	if c == nil || seen[c.Name] {
 		return &jsonObject{}
 	}
-	seen[c.Name] = true
-	defer delete(seen, c.Name)
-
-	obj := &jsonObject{}
 	fields := c.Fields
 	if m != nil && c.BaseClass != "" {
 		fields = m.GetAllClassFields(c.Name)
 	}
+	if len(fields) == 0 {
+		return &jsonObject{}
+	}
+
+	seen[c.Name] = true
+	defer delete(seen, c.Name)
+
+	obj := &jsonObject{}
 	for _, fi := range fields {
 		key := fi.Json
 		if key == "" {
@@ -71,7 +75,7 @@ func buildElem(m *MetaModel, fi *FieldInfo, seen map[string]bool) any {
 
 	// Timestamp serializes as epoch-millis number.
 	if base == "Timestamp" {
-		return 1700000000000 + rand.Int63n(1_000_000_000)
+		return 1700000000000 + rand.Int64N(1_000_000_000)
 	}
 
 	if m != nil {
@@ -91,16 +95,16 @@ func buildElem(m *MetaModel, fi *FieldInfo, seen map[string]bool) any {
 	case "string":
 		return randomWord(fi.Name)
 	case "number":
-		return rand.Intn(1000)
+		return rand.IntN(1000)
 	case "boolean":
-		return rand.Intn(2) == 0
+		return rand.IntN(2) == 0
 	case "File":
 		return ""
-	case "any", "Json", "Record<string,any>":
+	case "any", "Json", "Record<string,any>", "Record<string,object>":
 		// Untyped map / Json object — a couple of arbitrary pairs.
 		o := &jsonObject{}
 		o.add("key_0", randomWord(fi.Name))
-		o.add("key_1", rand.Intn(1000))
+		o.add("key_1", rand.IntN(1000))
 		return o
 	default:
 		// Unknown complex type with no meta-model to resolve — empty object.
@@ -116,7 +120,7 @@ func buildEntityResponse(m *MetaModel, c *ClassInfo) any {
 	return obj
 }
 
-// buildEntityResponse builds EntityResponse class
+// buildEntitiesResponse builds EntitiesResponse class
 func buildEntitiesResponse(m *MetaModel, c *ClassInfo) any {
 	obj := &jsonObject{}
 	obj.add("code", 0)
@@ -125,9 +129,10 @@ func buildEntitiesResponse(m *MetaModel, c *ClassInfo) any {
 	obj.add("pages", 1)
 	obj.add("total", 2)
 
-	list := make([]any, 0)
-	list = append(list, buildClass(m, c, map[string]bool{}))
-	list = append(list, buildClass(m, c, map[string]bool{}))
+	list := []any{
+		buildClass(m, c, map[string]bool{}),
+		buildClass(m, c, map[string]bool{}),
+	}
 
 	obj.add("list", list)
 	return obj
@@ -138,17 +143,14 @@ func enumSample(e *EnumInfo) any {
 	if len(e.Values) == 0 {
 		return 0
 	}
-	return e.Values[rand.Intn(len(e.Values))].Value
+	return e.Values[rand.IntN(len(e.Values))].Value
 }
 
 var sampleWords = []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu"}
 
 func randomWord(name string) string {
 	n := strings.ToLower(name)
-	if strings.HasSuffix(n, "id") {
-		return entity.GUID()
-	}
-	if strings.HasSuffix(n, "key") {
+	if strings.HasSuffix(n, "id") || strings.HasSuffix(n, "key") {
 		return entity.GUID()
 	}
 	if strings.HasSuffix(n, "code") {
@@ -158,9 +160,9 @@ func randomWord(name string) string {
 		return ""
 	}
 	if strings.HasSuffix(n, "email") {
-		return fmt.Sprintf("%s@%s.com", sampleWords[rand.Intn(len(sampleWords))], sampleWords[rand.Intn(len(sampleWords))])
+		return fmt.Sprintf("%s@%s.com", sampleWords[rand.IntN(len(sampleWords))], sampleWords[rand.IntN(len(sampleWords))])
 	}
-	return sampleWords[rand.Intn(len(sampleWords))]
+	return sampleWords[rand.IntN(len(sampleWords))]
 }
 
 // renderJSON pretty-prints the value tree, preserving object key order.
@@ -196,13 +198,16 @@ func renderJSON(v any, level int) string {
 }
 
 // CreateMethodResponseSample creates a sample JSON representation of a method
-// instance based on its fields, using a random value per field type.
-// Nested classes and enums are resolved via the meta-model; arrays get 2
-// sample entries and maps/Json get 2 sample key-value pairs.
+// response based on its return type.
 func CreateMethodResponseSample(m *MetaModel, c *MethodInfo) string {
-
+	if c == nil {
+		return ""
+	}
 	if c.ReturnClass == "StreamContent" {
 		return "Binary stream of byte array (file download or image)"
+	}
+	if m == nil {
+		return c.ReturnClass
 	}
 
 	if resp := m.FindClass(c.ReturnClass); resp != nil {
@@ -210,70 +215,53 @@ func CreateMethodResponseSample(m *MetaModel, c *MethodInfo) string {
 	}
 
 	getGenericTypeClass := func(node *TypeNode) *ClassInfo {
-		if len(node.Args) == 0 {
+		if node == nil || len(node.Args) == 0 {
 			return nil
-		} else {
-			return m.FindClass(node.Args[0].Name)
 		}
+		return m.FindClass(node.Args[0].Name)
 	}
 
 	if strings.HasPrefix(c.ReturnClass, "EntityResponse") {
 		if ci := getGenericTypeClass(c.ReturnType); ci != nil {
 			return renderJSON(buildEntityResponse(m, ci), 0)
-		} else {
-			return c.ReturnClass
 		}
+		return c.ReturnClass
 	}
 	if strings.HasPrefix(c.ReturnClass, "EntitiesResponse") {
 		if ci := getGenericTypeClass(c.ReturnType); ci != nil {
 			return renderJSON(buildEntitiesResponse(m, ci), 0)
-		} else {
-			return c.ReturnClass
 		}
+		return c.ReturnClass
 	}
 	return c.ReturnClass
 }
 
-// CreateMethodRequestSample creates a sample JSON representation of a method
-// instance based on its fields, using a random value per field type.
-// Nested classes and enums are resolved via the meta-model; arrays get 2
-// sample entries and maps/Json get 2 sample key-value pairs.
+// CreateMethodRequestSample creates a sample HTTP request representation for a method.
 func CreateMethodRequestSample(m *MetaModel, c *MethodInfo) string {
+	if c == nil {
+		return ""
+	}
 
-	sb := strings.Builder{}
-	sb.WriteString(fmt.Sprintf("[%s] https://path/to/api/v1%s\n", c.Method, c.FullPath()))
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[%s] https://path/to/api/v1%s\n", c.Method, c.FullPath())
 	sb.WriteString("\t-H \"Content-Type: application/json\"\n")
 	sb.WriteString("\t-H \"X-API-KEY: {{your-api-key}}\"\n")
 	sb.WriteString("\t-H \"X-ACCESS-TOKEN: {{your-access-token}}\"\n")
 
 	if c.BodyParam != nil {
-		bodyType := c.BodyParam.Type
-
-		if ci := m.FindClass(bodyType); ci != nil {
-			bodyType = renderJSON(buildClass(m, ci, map[string]bool{}), 0)
+		bodyType := strings.TrimPrefix(strings.TrimSpace(c.BodyParam.Type), "[]")
+		if m != nil {
+			if ci := m.FindClass(bodyType); ci != nil {
+				bodyType = renderJSON(buildClass(m, ci, map[string]bool{}), 0)
+			}
 		}
 
 		if c.BodyParam.IsArray {
-			sb.WriteString(fmt.Sprintf("[\n%s\n]\n", bodyType))
+			fmt.Fprintf(&sb, "[\n%s\n]\n", bodyType)
 		} else {
-			sb.WriteString(fmt.Sprintf("%s\n", bodyType))
+			fmt.Fprintf(&sb, "%s\n", bodyType)
 		}
 	}
-
-	/*
-		{{.Method}} https://path/to/api/v1{{.Path}} \
-		  -H "X-API-KEY: your_api_key"
-		  -H "X-ACCESS-TOKEN: your_access_token"
-	*/
-
-	/*
-		GET http://{{host}}/v1/accounts
-		Content-Type: application/json
-		X-API-KEY: {{goox-dashboard-key}}
-		X-Access-Token: {{goox-access-token}}
-
-
-	*/
 
 	return sb.String()
 }

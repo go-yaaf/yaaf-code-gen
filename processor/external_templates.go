@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"sync"
 	"text/template"
 )
 
@@ -10,17 +11,23 @@ type TemplateParams struct {
 	FuncMap  template.FuncMap
 }
 
-var ExtTemplates = make(map[string]*TemplateParams)
+var (
+	extTemplatesMu sync.RWMutex
+	ExtTemplates   = make(map[string]*TemplateParams)
+)
 
 func AddExternalTemplate(name, template string, funcMap template.FuncMap) {
-	tp := &TemplateParams{Template: template, FuncMap: funcMap}
-	ExtTemplates[name] = tp
+	extTemplatesMu.Lock()
+	defer extTemplatesMu.Unlock()
+	ExtTemplates[name] = &TemplateParams{Template: template, FuncMap: funcMap}
 }
 
 func GetExternalTemplate(name string, defaultTemplate string, defaultMap template.FuncMap) *TemplateParams {
-	if tmpl, ok := ExtTemplates[name]; ok {
+	extTemplatesMu.RLock()
+	tmpl, ok := ExtTemplates[name]
+	extTemplatesMu.RUnlock()
+	if ok {
 		return tmpl
-	} else {
-		return &TemplateParams{Template: defaultTemplate, FuncMap: defaultMap}
 	}
+	return &TemplateParams{Template: defaultTemplate, FuncMap: defaultMap}
 }

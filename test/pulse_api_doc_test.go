@@ -17,12 +17,15 @@ func TestPulseApiDoc(t *testing.T) {
 
 	// Get all source folders
 	gp := os.Getenv("GOPATH")
+	f1 := fmt.Sprintf("%s/src/bitbucket.org/shieldiot/pulse/pulse-model", gp)
+	f2 := fmt.Sprintf("%s/src/bitbucket.org/shieldiot/pulse/pulse-api/rest", gp)
+	skipIfUnavailable(t, f1, f2)
 
 	// Model
-	gen.WithSourceFolder(fmt.Sprintf("%s/src/bitbucket.org/shieldiot/pulse/pulse-model", gp), "model")
+	gen.WithSourceFolder(f1, "model")
 
 	// Services
-	gen.WithSourceFolder(fmt.Sprintf("%s/src/bitbucket.org/shieldiot/pulse/pulse-api/rest", gp), "services")
+	gen.WithSourceFolder(f2, "services")
 
 	// Refer only to src files including the following path
 	gen.WithPathFilter("/bitbucket.org/shieldiot/")

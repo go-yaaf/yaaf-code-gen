@@ -17,7 +17,7 @@ const ENUM_TMPL = `
             <h3 class="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Enums</h3>
 			<ul class="space-y-1 text-sm">
 			{{range .EnumList}}
-				<a href="type_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a>
+				<li><a href="type_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a></li>
 			{{end}}
             </ul>
         </div>
@@ -61,7 +61,7 @@ const ENUM_VALUES_TMPL = `
 						<span class="text-gray-100 leading-relaxed text-sm mb-2">{{.}}</span><br>
 					{{end}}
 				</td>
-			<tr>
+			</tr>
 			{{end}}
 		</tbody>
 	</table>

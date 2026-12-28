@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -34,6 +35,7 @@ func NewFieldInfo(name string, doc ...string) *FieldInfo {
 		IsComplex:    false,
 		IsGeneric:    false,
 		GenericTypes: make([]StringKeyValue, 0),
+		Docs:         make([]string, 0, len(doc)),
 	}
 	fi.Docs = append(fi.Docs, doc...)
 	return fi
@@ -41,10 +43,9 @@ func NewFieldInfo(name string, doc ...string) *FieldInfo {
 
 // GetGenericsIndicesList returns the generics indices list
 func (f *FieldInfo) GetGenericsIndicesList() string {
-	list := make([]string, 0)
+	list := make([]string, 0, len(f.GenericTypes))
 	for _, svk := range f.GenericTypes {
-		ind := fmt.Sprintf("%s %s", svk.Key, svk.Value)
-		list = append(list, ind)
+		list = append(list, fmt.Sprintf("%s %s", svk.Key, svk.Value))
 	}
 	return strings.Join(list, ",")
 }
@@ -55,12 +56,9 @@ func (f *FieldInfo) Clone() *FieldInfo {
 		return nil
 	}
 
-	// 1. Shallow copy all scalar fields at once
 	cloned := *f
-
-	for _, svk := range f.GenericTypes {
-		cloned.GenericTypes = append(cloned.GenericTypes, StringKeyValue{Key: svk.Key, Value: svk.Value})
-	}
+	cloned.Docs = slices.Clone(f.Docs)
+	cloned.GenericTypes = slices.Clone(f.GenericTypes)
 	return &cloned
 }
 

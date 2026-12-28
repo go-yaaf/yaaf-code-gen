@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -15,11 +14,13 @@ import (
 // a single, path-safe file-name component. Model names such as service TsName,
 // @Context and @Path values originate from free-text source comments; using them
 // verbatim in an output path would allow path traversal (e.g. "../../../etc/x").
-// This keeps only the final path component and strips separators / parent refs.
+// This strips null bytes, keeps only the final path component, and removes
+// separators / parent refs.
 func SanitizeName(name string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(name), "\x00", "")
 	// Normalize Windows-style separators so traversal is collapsed regardless of
 	// the host OS, then keep only the final path component.
-	normalized := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	normalized := strings.ReplaceAll(cleaned, "\\", "/")
 	base := filepath.Base(filepath.Clean(normalized))
 	base = strings.ReplaceAll(base, "/", "")
 	base = strings.ReplaceAll(base, "\\", "")
@@ -30,9 +31,13 @@ func SanitizeName(name string) string {
 }
 
 // ConfinedJoin joins base with the given (already file-name-shaped) segment and
-// verifies the result stays within base. It is a defense-in-depth check on top
-// of sanitizeName: it returns an error if the resulting path would escape base.
+// verifies the result stays strictly within base. It is a defense-in-depth check
+// on top of SanitizeName: it returns an error if segment is empty, resolves to
+// base itself, or would escape base.
 func ConfinedJoin(base, segment string) (string, error) {
+	if segment == "" {
+		return "", fmt.Errorf("refusing to write empty segment under %q", base)
+	}
 	joined := filepath.Join(base, segment)
 	absBase, err := filepath.Abs(base)
 	if err != nil {
@@ -43,7 +48,7 @@ func ConfinedJoin(base, segment string) (string, error) {
 		return "", err
 	}
 	rel, err := filepath.Rel(absBase, absJoined)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("refusing to write outside target folder: %q", joined)
 	}
 	return joined, nil
@@ -54,7 +59,7 @@ type Processor interface {
 	Start() error
 }
 
-// BaseProcessor parses proto files and generates abstract meta Model
+// BaseProcessor holds shared processor state and file helpers.
 type BaseProcessor struct {
 	Output     string
 	Model      *model.MetaModel
@@ -62,31 +67,74 @@ type BaseProcessor struct {
 	ApiVersion string // API version
 }
 
-// FileCopy copies a single file from src to dst
-func (p *BaseProcessor) FileCopy(src, dst string) error {
-	var err error
-	var srcFd *os.File
-	var dstFd *os.File
-	var srcInfo os.FileInfo
+// EnsureDir creates dir and any missing parent directories with restricted permissions.
+func (p *BaseProcessor) EnsureDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return fmt.Errorf("creating directory %q: %w", dir, err)
+	}
+	return nil
+}
 
-	if srcFd, err = os.Open(src); err != nil {
+// WriteFileChecked writes content to filePath and checks both write and close errors.
+func (p *BaseProcessor) WriteFileChecked(filePath, content string) (err error) {
+	f, err := os.Create(filePath)
+	if err != nil {
+		return fmt.Errorf("creating file %q: %w", filePath, err)
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("closing file %q: %w", filePath, cerr)
+		}
+	}()
+	if _, err = f.WriteString(content); err != nil {
+		return fmt.Errorf("writing file %q: %w", filePath, err)
+	}
+	return nil
+}
+
+// WriteConfinedFile sanitizes rawName, confines the target path to folder, and writes content.
+// It returns the sanitized base name used (without ext) when written.
+func (p *BaseProcessor) WriteConfinedFile(folder, rawName, ext, content string) (string, error) {
+	safeName := SanitizeName(rawName)
+	if safeName == "" {
+		return "", fmt.Errorf("unsafe name %q", rawName)
+	}
+	fileName, err := ConfinedJoin(folder, safeName+ext)
+	if err != nil {
+		return "", err
+	}
+	if err := p.WriteFileChecked(fileName, content); err != nil {
+		return "", err
+	}
+	return safeName, nil
+}
+
+// FileCopy copies a single file from src to dst
+func (p *BaseProcessor) FileCopy(src, dst string) (err error) {
+	srcFd, err := os.Open(src)
+	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = srcFd.Close()
 	}()
 
-	if dstFd, err = os.Create(dst); err != nil {
+	srcInfo, err := srcFd.Stat()
+	if err != nil {
+		return err
+	}
+
+	dstFd, err := os.Create(dst)
+	if err != nil {
 		return err
 	}
 	defer func() {
-		_ = dstFd.Close()
+		if cerr := dstFd.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
 	}()
 
 	if _, err = io.Copy(dstFd, srcFd); err != nil {
-		return err
-	}
-	if srcInfo, err = os.Stat(src); err != nil {
 		return err
 	}
 	return os.Chmod(dst, srcInfo.Mode())
@@ -94,11 +142,8 @@ func (p *BaseProcessor) FileCopy(src, dst string) error {
 
 // DirCopy copies a whole directory recursively
 func (p *BaseProcessor) DirCopy(src string, dst string) error {
-	var err error
-	var fds []os.DirEntry
-	var fileInfo os.FileInfo
-
-	if fileInfo, err = os.Stat(src); err != nil {
+	fileInfo, err := os.Stat(src)
+	if err != nil {
 		return err
 	}
 
@@ -106,30 +151,43 @@ func (p *BaseProcessor) DirCopy(src string, dst string) error {
 		return err
 	}
 
-	if fds, err = os.ReadDir(src); err != nil {
+	fds, err := os.ReadDir(src)
+	if err != nil {
 		return err
 	}
 	for _, fd := range fds {
-		srcPath := path.Join(src, fd.Name())
-		dstPath := path.Join(dst, fd.Name())
+		srcPath := filepath.Join(src, fd.Name())
+		dstPath := filepath.Join(dst, fd.Name())
 
 		if fd.IsDir() {
 			if err = p.DirCopy(srcPath, dstPath); err != nil {
-				fmt.Println(err)
+				return err
 			}
 		} else {
 			if err = p.FileCopy(srcPath, dstPath); err != nil {
-				fmt.Println(err)
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// TrimNewLines remove multiple new lines for better readability
+// TrimNewLines collapses any run of 3 or more consecutive newlines into two newlines.
 func (p *BaseProcessor) TrimNewLines(source string) string {
-	// Remove newlines
-	result := strings.ReplaceAll(source, "\n\n\n\n", "\n\n")
-	result = strings.ReplaceAll(result, "\n\n\n", "\n\n")
-	return result
+	var b strings.Builder
+	b.Grow(len(source))
+	newlines := 0
+	for i := 0; i < len(source); i++ {
+		ch := source[i]
+		if ch == '\n' {
+			newlines++
+			if newlines <= 2 {
+				b.WriteByte(ch)
+			}
+		} else {
+			newlines = 0
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }

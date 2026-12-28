@@ -15,7 +15,7 @@ func NewPackageInfo(name string) *PackageInfo {
 	return &PackageInfo{
 		Name:     name,
 		Docs:     make([]string, 0),
-		Classes:  make(map[string]*ClassInfo, 0),
+		Classes:  make(map[string]*ClassInfo),
 		Enums:    make(map[string]*EnumInfo),
 		Services: make(map[string]*ServiceInfo),
 		Sockets:  make(map[string]*WebSocketInfo),
@@ -23,15 +23,13 @@ func NewPackageInfo(name string) *PackageInfo {
 	}
 }
 
-// fill dependencies
+// fill dependencies for classes and services in this package
 func (p *PackageInfo) fillDependencies(mm *MetaModel) {
-	for _, pkg := range mm.Packages {
-		for _, ci := range pkg.Classes {
-			ci.fillDependencies(mm)
-		}
-		for _, si := range pkg.Services {
-			si.fillDependencies(mm)
-		}
+	for _, ci := range p.Classes {
+		ci.fillDependencies(mm)
+	}
+	for _, si := range p.Services {
+		si.fillDependencies(mm)
 	}
 }
 
@@ -40,14 +38,9 @@ func (p *PackageInfo) AddAlias(alias, name string) {
 	p.Aliases[alias] = name
 }
 
-// ReplaceAliases replace all aliases
+// replaceAliases replaces all aliases for services in this package
 func (p *PackageInfo) replaceAliases(mm *MetaModel) {
-	for _, pkg := range mm.Packages {
-		//for _, ci := range pkg.Classes {
-		//	ci.replaceAliases(pkg)
-		//}
-		for _, si := range pkg.Services {
-			si.replaceAliases(pkg)
-		}
+	for _, si := range p.Services {
+		si.replaceAliases(p, mm)
 	}
 }

@@ -3,79 +3,56 @@ package parser
 import (
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
-	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-yaaf/yaaf-code-gen/model"
 )
 
-var goPrimitiveTypes = map[string]string{
-	"double":   "number",
-	"float":    "number",
-	"float32":  "number",
-	"float64":  "number",
-	"int":      "number",
-	"int32":    "number",
-	"int64":    "number",
-	"uint":     "number",
-	"uint32":   "number",
-	"uint64":   "number",
-	"sint":     "number",
-	"sint32":   "number",
-	"sint64":   "number",
-	"fixed32":  "number",
-	"fixed64":  "number",
-	"sfixed32": "number",
-	"sfixed64": "number",
-	"bool":     "boolean",
-	"string":   "string",
-	"bytes":    "File",
-	"any":      "any",
-}
-
 // FileParser is used to parse go file and extract the meta model
 type FileParser struct {
-	Model       *model.MetaModel
-	ClassMap    map[string]*model.ClassInfo
-	pathFilters []string // Filter to process only files that their path includes the filters list
-	parsedFiles map[string]bool
+	Model             *model.MetaModel
+	ClassMap          map[string]*model.ClassInfo
+	pathFilters       []string // Filter to process only files that their path includes the filters list
+	parsedFiles       map[string]bool
+	pendingEnumValues map[string][]*model.EnumValueInfo
+	pendingMethods    map[string][]*model.MethodInfo
 }
 
-func NewFileParser(model *model.MetaModel, filters []string) *FileParser {
+func NewFileParser(m *model.MetaModel, filters []string) *FileParser {
 	return &FileParser{
-		Model:       model,
-		pathFilters: filters,
-		parsedFiles: make(map[string]bool),
+		Model:             m,
+		pathFilters:       filters,
+		parsedFiles:       make(map[string]bool),
+		pendingEnumValues: make(map[string][]*model.EnumValueInfo),
+		pendingMethods:    make(map[string][]*model.MethodInfo),
 	}
 }
 
 // region General Methods ----------------------------------------------------------------------------------------------
 
 // ParseFile parse go file
-func (p *FileParser) ParseFile(path string) error {
-
-	// Check filters
-	// If file was already parsed, skip it
-	if parsed, ok := p.parsedFiles[path]; ok {
-		if parsed {
-			return nil
-		}
+func (p *FileParser) ParseFile(filePath string) error {
+	cleanPath := filepath.Clean(filePath)
+	if p.parsedFiles[cleanPath] {
+		return nil
 	}
 
 	fSet := token.NewFileSet()
-	result, err := parser.ParseFile(fSet, path, nil, parser.ParseComments)
+	result, err := parser.ParseFile(fSet, cleanPath, nil, parser.ParseComments)
 	if err != nil {
 		return err
-	} else {
-		p.parsedFiles[path] = true
 	}
+	p.parsedFiles[cleanPath] = true
 
 	for _, imp := range result.Imports {
-		imPath := p.getAbsolutePath(imp.Path.Value)
-		p.ParseFolder(imPath)
+		if imPath := p.getAbsolutePath(imp.Path.Value); imPath != "" {
+			p.ParseFolder(imPath)
+		}
 	}
 
 	for _, dcl := range result.Decls {
@@ -84,32 +61,46 @@ func (p *FileParser) ParseFile(path string) error {
 			_ = p.processType(result.Name.Name, spec)
 		case *ast.FuncDecl:
 			_ = p.processServiceMethod(spec)
-		default:
-			//fmt.Println("ParseFile: spec is not *ast.GenDecl or *ast.FuncDecl")
 		}
 	}
 	return nil
 }
 
 func (p *FileParser) ParseFolder(folderPath string) {
-	if files, err := os.ReadDir(folderPath); err == nil {
-		for _, fe := range files {
-			filePath := path.Join(folderPath, fe.Name())
-			if strings.HasSuffix(filePath, ".go") {
-				if p.checkFilter(filePath) {
-					_ = p.ParseFile(filePath)
-				}
+	if folderPath == "" {
+		return
+	}
+	files, err := os.ReadDir(folderPath)
+	if err != nil {
+		return
+	}
+	for _, fe := range files {
+		if fe.IsDir() {
+			continue
+		}
+		filePath := filepath.Join(folderPath, fe.Name())
+		if filepath.Ext(filePath) == ".go" {
+			if p.checkFilter(filePath) {
+				_ = p.ParseFile(filePath)
 			}
 		}
 	}
 }
 
-// Get absolute path from relative path
+// Get absolute path from import path
 func (p *FileParser) getAbsolutePath(relPath string) string {
-	relPath = strings.ReplaceAll(relPath, "\"", "")
+	relPath = strings.Trim(relPath, `"`)
+	if relPath == "" {
+		return ""
+	}
 	gp := os.Getenv("GOPATH")
-	srcPath := fmt.Sprintf("%s/src", gp)
-	return path.Join(srcPath, relPath)
+	if gp == "" {
+		gp = build.Default.GOPATH
+	}
+	if gp == "" {
+		return ""
+	}
+	return filepath.Join(gp, "src", relPath)
 }
 
 func (p *FileParser) checkFilter(filePath string) bool {
@@ -117,111 +108,129 @@ func (p *FileParser) checkFilter(filePath string) bool {
 		return true
 	}
 
+	normalized := filepath.ToSlash(filePath)
+
 	// Check the filters
 	for _, filter := range p.pathFilters {
-		if strings.Contains(filePath, filter) {
+		if strings.Contains(normalized, filter) {
 			return true
 		}
 	}
 
 	// Check yaaf-common
-	if strings.Contains(filePath, "/yaaf-common/") {
+	if strings.Contains(normalized, "/yaaf-common/") {
 		return true
 	}
 
 	// Check yaaf-common-net
-	if strings.Contains(filePath, "/yaaf-common-net/") {
+	if strings.Contains(normalized, "/yaaf-common-net/") {
 		return true
 	}
 
 	return false
 }
 
-// process file
+// processType processes all TypeSpecs within a GenDecl (supporting grouped type (...) blocks).
 func (p *FileParser) processType(pkgName string, decl *ast.GenDecl) error {
 	if len(decl.Specs) < 1 {
 		return fmt.Errorf("no specs found")
 	}
 
-	switch spec := decl.Specs[0].(type) {
-	case *ast.TypeSpec:
-		break
-	case *ast.ImportSpec:
-		return nil
-	default:
-		return fmt.Errorf("unknown spec type %T", spec)
+	var firstErr error
+	for _, rawSpec := range decl.Specs {
+		spec, ok := rawSpec.(*ast.TypeSpec)
+		if !ok {
+			continue
+		}
+
+		ti := model.NewTypeInfo(spec.Name.Name)
+		ti.PackageFullName = "model"
+		ti.PackageShortName = "model"
+
+		// For a single-spec declaration, Go attaches the doc comment to decl.Doc.
+		// For a grouped type (...) block, each spec has its own spec.Doc.
+		var groups []*ast.CommentGroup
+		if len(decl.Specs) == 1 && decl.Doc != nil {
+			groups = append(groups, decl.Doc)
+		}
+		if spec.Doc != nil {
+			groups = append(groups, spec.Doc)
+		}
+		if spec.Comment != nil {
+			groups = append(groups, spec.Comment)
+		}
+
+		p.processTypeComments(ti, groups...)
+		var err error
+		switch ti.Type {
+		case "@Entity":
+			err = p.processEntityType(ti, spec)
+		case "@Data":
+			err = p.processDataType(ti, spec)
+		case "@Alias":
+			err = p.processAliasType(ti, spec)
+		case "@Enum":
+			err = p.processEnumType(ti, spec)
+		case "@EnumValues":
+			err = p.processEnumValues(ti, spec)
+		case "@Service":
+			err = p.processServiceType(ti, spec)
+		default:
+			continue
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-
-	// At this point, it is known that spec is of type ast.TypeSpec
-	spec, _ := decl.Specs[0].(*ast.TypeSpec)
-
-	ti := model.NewTypeInfo(spec.Name.Name)
-	ti.PackageFullName = "model"  // pkgName
-	ti.PackageShortName = "model" // pkgName
-
-	p.processTypeComments(ti, decl.Doc, spec.Comment)
-	switch ti.Type {
-	case "@Entity":
-		return p.processEntityType(ti, decl)
-	case "@Data":
-		return p.processDataType(ti, decl)
-	case "@Alias":
-		return p.processAliasType(ti, decl)
-	case "@Enum":
-		return p.processEnumType(ti, decl)
-	case "@EnumValues":
-		return p.processEnumValues(ti, decl)
-	case "@Service":
-		return p.processServiceType(ti, decl)
-	default:
-		return fmt.Errorf("unknown type %s", ti.Type)
-	}
+	return firstErr
 }
 
 // Process class comments
 func (p *FileParser) processTypeComments(ti *model.TypeInfo, groups ...*ast.CommentGroup) {
-
-	// collect all comments
-	list := make([]*ast.Comment, 0)
-	for _, group := range groups {
-		if group != nil {
-			list = append(list, group.List...)
-		}
-	}
-
 	// process comments
-	for _, comment := range list {
-		if line := p.trimComment(comment.Text); len(line) == 0 {
+	for _, group := range groups {
+		if group == nil {
 			continue
-		} else {
+		}
+		for _, comment := range group.List {
+			line := p.trimComment(comment.Text)
+			if len(line) == 0 {
+				continue
+			}
+
 			if strings.HasPrefix(line, "@Entity:") {
 				ti.TableName = p.getTagValue(line, "@Entity:")
 				ti.Type = "@Entity"
 			} else if strings.HasPrefix(line, "@Data") {
 				ti.Type = "@Data"
-			} else if strings.HasPrefix(line, "@Alias") {
+			} else if strings.HasPrefix(line, "@Alias:") {
 				ti.Alias = p.getTagValue(line, "@Alias:")
 				ti.Type = "@Alias"
-			} else if strings.HasPrefix(line, "@EnumValuesFor") {
+			} else if strings.HasPrefix(line, "@Alias") {
+				ti.Type = "@Alias"
+			} else if strings.HasPrefix(line, "@EnumValuesFor:") {
 				ti.TableName = p.getTagValue(line, "@EnumValuesFor:")
 				ti.Type = "@EnumValues"
 			} else if strings.HasPrefix(line, "@Enum") {
 				ti.Type = "@Enum"
-			} else if strings.HasPrefix(line, "@Service") {
+			} else if strings.HasPrefix(line, "@Service:") {
 				altName := p.getTagValue(line, "@Service:")
-				if altName != "@Service" {
+				if altName != "" {
 					ti.TsName = altName
 				} else {
 					ti.TsName = model.Title(ti.TsName)
 				}
 				ti.Type = "@Service"
-			} else if strings.HasPrefix(line, "@Path") {
+			} else if strings.HasPrefix(line, "@Service") {
+				ti.TsName = model.Title(ti.TsName)
+				ti.Type = "@Service"
+			} else if strings.HasPrefix(line, "@Path:") {
 				ti.Path = p.getTagValue(line, "@Path:")
-			} else if strings.HasPrefix(line, "@RequestHeader") {
+			} else if strings.HasPrefix(line, "@RequestHeader:") {
 				ti.AddHeader(p.getTagValue(line, "@RequestHeader:"))
-			} else if strings.HasPrefix(line, "@Context") {
+			} else if strings.HasPrefix(line, "@Context:") {
 				ti.Context = p.getTagValue(line, "@Context:")
-			} else if strings.HasPrefix(line, "@ResourceGroup") {
+			} else if strings.HasPrefix(line, "@ResourceGroup:") {
 				ti.Group = p.getTagValue(line, "@ResourceGroup:")
 			} else {
 				ti.Docs = append(ti.Docs, line)
@@ -237,38 +246,32 @@ func (p *FileParser) trimComment(line string) string {
 	trimmed := strings.TrimSpace(line)
 
 	if strings.HasPrefix(trimmed, "/*") {
-		trimmed = strings.Replace(trimmed, "/*", "", 1)
-		trimmed = strings.TrimSpace(trimmed)
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "/*"))
 	}
-
+	if strings.HasSuffix(trimmed, "*/") {
+		trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, "*/"))
+	}
 	if strings.HasPrefix(trimmed, "*") {
-		trimmed = strings.Replace(trimmed, "*", "", 1)
-		trimmed = strings.TrimSpace(trimmed)
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "*"))
 	}
-
 	if strings.HasPrefix(trimmed, "//") {
-		trimmed = strings.Replace(trimmed, "//", "", 1)
-		trimmed = strings.TrimSpace(trimmed)
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "//"))
 	}
 	return trimmed
 }
 
 // Get simple name (not canonical name)
 func (p *FileParser) getSimpleName(name string) string {
-
 	idx := strings.LastIndex(name, ".")
 	if idx > 0 {
 		return name[idx+1:]
-	} else {
-		return name
 	}
+	return name
 }
 
 // Extract tag value from comment with tag
 func (p *FileParser) getTagValue(line string, tag string) string {
-	value := strings.Replace(line, tag, "", 1)
-	value = strings.TrimSpace(value)
-	return value
+	return strings.TrimSpace(strings.TrimPrefix(line, tag))
 }
 
 // endregion

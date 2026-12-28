@@ -4,31 +4,33 @@ import (
 	"fmt"
 	"html/template"
 	"log"
-	"os"
-	"path"
 
-	. "github.com/go-yaaf/yaaf-code-gen/model"
+	"github.com/go-yaaf/yaaf-code-gen/model"
+	"github.com/go-yaaf/yaaf-code-gen/processor"
 )
 
 // Generate services documentation files
-func (p *HtmlProcessor) generateServicesHtml(root *template.Template) {
-
-	// serviceGroups := p.Model.ListServiceGroups("")
+func (p *HtmlProcessor) generateServicesHtml(root *template.Template) error {
 	list := p.Model.ListServices()
 	for _, serviceInfo := range list {
+		safeName := processor.SanitizeName(serviceInfo.Name)
+		if safeName == "" {
+			log.Printf("skipping service with unsafe name: %q", serviceInfo.Name)
+			continue
+		}
+		fileName, err := processor.ConfinedJoin(p.Output, fmt.Sprintf("service_%s.html", safeName))
+		if err != nil {
+			log.Printf("skipping service %q: %v", serviceInfo.Name, err)
+			continue
+		}
 
-		fileName := path.Join(p.Output, fmt.Sprintf("service_%s.html", serviceInfo.Name))
-
-		data := NewTemplateData(p.ApiName, p.ApiVersion)
+		data := model.NewTemplateData(p.ApiName, p.ApiVersion)
 		data.ServiceInfo = serviceInfo
 		data.ServiceGroups = p.Model.ListServiceGroups(serviceInfo.Name)
 
-		if f, err := os.Create(fileName); err != nil {
-			log.Fatal("Error creating file: ", fileName, err)
-		} else if err = root.ExecuteTemplate(f, "SERVICE_TMPL", data); err != nil {
-			panic(err)
-		} else {
-			_ = f.Close()
+		if err := p.writeTemplate(root, fileName, "SERVICE_TMPL", data); err != nil {
+			return err
 		}
 	}
+	return nil
 }

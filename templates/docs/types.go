@@ -53,7 +53,7 @@ const TYPES_TMPL = `
             <h3 class="text-xs font-semibold text-slate-400 uppercase tracking-wider my-4">{{.Name}}</h3>
             <ul class="space-y-1 text-sm">
 				{{range .List}}
-                    <a href="type_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a>
+                    <li><a href="type_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a></li>
 				{{end}}
             </ul>
 			{{end}}
@@ -69,11 +69,11 @@ const TYPES_TMPL = `
 		<!-- Left Column: Types List. Each label wraps its own radio, which is  -->
 		<!-- both the selection state and the scroll anchor (see .type-radio).  -->
         <div id="type_list" class="p-6 md:p-12 space-y-4 max-w-3xl">
-			{{range .ClassGroups}}
-			{{range $i, $e := .List}}
+			{{range $gi, $g := .ClassGroups}}
+			{{range $i, $e := $g.List}}
             <label for="r-{{$e.TsName}}" id="{{$e.TsName}}"
                    class="type-item block cursor-pointer scroll-mt-16 rounded-lg p-4 -mx-2 hover:bg-slate-800/60 transition-colors">
-                <input type="radio" name="type" id="r-{{$e.TsName}}" class="type-radio" tabindex="-1" {{if eq $i 0}}checked{{end}}>
+                <input type="radio" name="type" id="r-{{$e.TsName}}" class="type-radio" tabindex="-1" {{if and (eq $gi 0) (eq $i 0)}}checked{{end}}>
                 <h2 class="text-xl font-bold text-white mb-2">{{$e.Name}}</h2>
 				{{range $e.Docs}}<p class="text-slate-300 leading-relaxed mb-1">{{.}}</p>{{end}}
             </label>
@@ -93,10 +93,7 @@ const TYPES_TMPL = `
                         <!-- Field name and type on one line -->
                         <div class="flex gap-x-2 w-full">
                             <span class="w-1/2 font-mono font-semibold text-emerald-400">{{.Name}}</span>
-                            <!-- <span class="w-1/2 font-mono text-slate-200">{{.Type}}</span> -->
-							<span class="w-1/2 font-mono text-slate-200" style="cursor:pointer" onclick="window.open('', '_blank', 'width=400,height=300').document.write('<h1>Hello World</h1>')">
-							{{.Type}}
-							</span>
+                            <span class="w-1/2 font-mono text-slate-200">{{.Type}}</span>
                         </div>
                         <!-- Description lines below -->
 						{{range .Docs}}

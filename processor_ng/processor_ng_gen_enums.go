@@ -1,68 +1,56 @@
 package processor_ng
 
 import (
+	"bytes"
 	"fmt"
 	"log"
-	"os"
-	"path"
+	"path/filepath"
 	"text/template"
 
-	"github.com/go-yaaf/yaaf-code-gen/model"
-
-	. "github.com/go-yaaf/yaaf-code-gen/processor"
+	"github.com/go-yaaf/yaaf-code-gen/processor"
 )
 
 // region TS template Enums Processor ----------------------------------------------------------------------------------
 
-// Generate enums
-func (p *NgProcessor) handleTsEnums() {
-
+// Generate enums and return the sanitized names written.
+func (p *NgProcessor) handleTsEnums() ([]string, error) {
 	funcMap := template.FuncMap{
-		"toDisplayName": toDisplayName,
+		"toDisplayName": processor.ToDisplayName,
 	}
 
-	var enumList []model.EnumInfo
-	for _, v := range p.Model.Packages {
-		for _, enum := range v.Enums {
-			enumList = append(enumList, *enum)
+	enumList := p.Model.ListEnums()
 
-			// If this is a flag enum, put the native value in the class field
-			if enum.IsFlags {
-				tsTypes[enum.Name] = "number"
-			}
-		}
+	folder := filepath.Join(p.Output, "model")
+	if err := p.EnsureDir(folder); err != nil {
+		return nil, err
 	}
 
-	folder := path.Join(p.Output, "model")
-	p.makeDir(folder)
+	tp := processor.GetExternalTemplate("enum", enumTsTemplate, funcMap)
+	tmpl, err := template.New("base_enum.ts.tpl").Funcs(tp.FuncMap).Parse(tp.Template)
+	if err != nil {
+		return nil, fmt.Errorf("parsing enum template: %w", err)
+	}
 
 	var list []string
-
-	tp := GetExternalTemplate("enum", enumTsTemplate, funcMap)
-	tmpl, _ := template.New("base_enum.ts.tpl").Funcs(tp.FuncMap).Parse(tp.Template)
 	for _, enum := range enumList {
-		safeName := SanitizeName(enum.Name)
+		safeName := processor.SanitizeName(enum.Name)
 		if safeName == "" {
 			log.Printf("skipping enum with unsafe name: %q", enum.Name)
 			continue
 		}
-		list = append(list, enum.Name)
-		fileName, err := ConfinedJoin(folder, fmt.Sprintf("%s.ts", safeName))
-		if err != nil {
-			log.Printf("skipping enum %q: %v", enum.Name, err)
-			continue
+
+		var tpl bytes.Buffer
+		if err := tmpl.Execute(&tpl, *enum); err != nil {
+			return nil, fmt.Errorf("executing enum template for %q: %w", enum.Name, err)
 		}
-		if f, err := os.Create(fileName); err != nil {
-			log.Fatal("Error creating file: ", fileName, err)
-		} else if er := tmpl.Execute(f, enum); er != nil {
-			log.Fatal("Error executing template [base_enum.ts.tpl]: ", er)
-		} else {
-			_ = f.Close()
+
+		if _, err := p.WriteConfinedFile(folder, safeName, ".ts", tpl.String()); err != nil {
+			return nil, fmt.Errorf("writing enum %q: %w", enum.Name, err)
 		}
+		list = append(list, safeName)
 	}
 
-	// Create the enums index file
-	//p.generateIndexTs(list, folder)
+	return list, nil
 }
 
 // endregion
@@ -95,27 +83,6 @@ export function Map{{.Name}}s() : Map<{{.Name}}, string> {
     {{range .Values}}result.set({{$.Name}}.{{.Name}}, '{{.Name | toDisplayName}}');
 	{{end}}
     return result;
-}
-`
-
-var enumFlagsTsTemplate = `
-// {{range .Docs}} {{.}} {{end}}
-export enum {{.Name}} {
- {{range .Values}}
-    // {{range .Docs}}{{.}} {{end}}
-    {{.Name}} = {{.Shifter}} << {{.Value}},
- {{end}}
-}
-`
-var enumMapTsTemplate = `
-// Return a map of Enum values to enum strings
-export function MapEnumValues() : Map<string, string> {
-
-    let result: Map<string, string> = new Map<string, string>();
-    {{range .}}{{ $dv := .Name }}{{range .Values}}
-	result.set("{{$dv}}.{{.Value}}", "{{.Name}}");{{end}}{{end}}
-    
-	return result;
 }
 `
 

@@ -1,5 +1,7 @@
 package model
 
+import "slices"
+
 // region Enum Info structure ------------------------------------------------------------------------------------------
 
 // EnumInfo enum information
@@ -32,10 +34,13 @@ func (e *EnumInfo) Clone() *EnumInfo {
 		return nil
 	}
 
-	// 1. Shallow copy all scalar fields at once
 	cloned := *e
-	for _, val := range e.Values {
-		cloned.Values = append(cloned.Values, val.Clone())
+	cloned.TypeInfo = e.TypeInfo.clone()
+	if e.Values != nil {
+		cloned.Values = make([]*EnumValueInfo, len(e.Values))
+		for i, val := range e.Values {
+			cloned.Values[i] = val.Clone()
+		}
 	}
 	return &cloned
 }
@@ -62,8 +67,8 @@ func (ev *EnumValueInfo) Clone() *EnumValueInfo {
 		return nil
 	}
 
-	// 1. Shallow copy all scalar fields at once
 	cloned := *ev
+	cloned.Docs = slices.Clone(ev.Docs)
 	return &cloned
 }
 

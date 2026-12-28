@@ -18,9 +18,10 @@ func TestPulseGenerator(t *testing.T) {
 	// Get all source folders
 	gp := os.Getenv("GOPATH")
 	f1 := fmt.Sprintf("%s/src/bitbucket.org/shieldiot/pulse/pulse-model", gp)
+	f2 := fmt.Sprintf("%s/src/bitbucket.org/shieldiot/pulse/pulse-api/rest", gp)
+	skipIfUnavailable(t, f1, f2)
 	gen.WithSourceFolder(f1, "model")
 
-	f2 := fmt.Sprintf("%s/src/bitbucket.org/shieldiot/pulse/pulse-api/rest", gp)
 	gen.WithSourceFolder(f2, "services")
 
 	gen.WithPathFilter("/bitbucket.org/shieldiot/")

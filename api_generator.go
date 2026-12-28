@@ -2,14 +2,9 @@ package generator
 
 import (
 	"fmt"
-	"os"
-	"path"
-	"path/filepath"
-	"strings"
 	"text/template"
 
 	"github.com/go-yaaf/yaaf-code-gen/model"
-	"github.com/go-yaaf/yaaf-code-gen/parser"
 	"github.com/go-yaaf/yaaf-code-gen/processor"
 	"github.com/go-yaaf/yaaf-code-gen/processor_html"
 )
@@ -82,70 +77,14 @@ func (cg *ApiGenerator) WithServiceTemplate(template string, funcMap template.Fu
 
 // Process the source folders and generate artifacts
 func (cg *ApiGenerator) Process() error {
-
-	// run the file parser to fill the metamodel
-	if err := cg.parseSourceFiles(); err != nil {
-		return fmt.Errorf("failed to parse source files: %s", err.Error())
+	if err := parseFolders(cg.Model, cg.sourceFolders, cg.pathFilters); err != nil {
+		return fmt.Errorf("failed to parse source files: %w", err)
 	}
 
-	// replace all aliases
 	cg.Model.ReplaceAliases()
-
-	// fill the dependencies
 	cg.Model.FillDependencies()
 
-	// generate the artifacts
 	return cg.createHTMLFiles()
-}
-
-// Parse all files in the list of folders and fill the metamodel
-func (cg *ApiGenerator) parseSourceFiles() error {
-	fileParser := parser.NewFileParser(cg.Model, cg.pathFilters)
-	for folder, _ := range cg.sourceFolders {
-		if err := filepath.Walk(folder, func(filePath string, info os.FileInfo, err error) error {
-			return cg.parseFile(fileParser, filePath, info, err)
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Parse specific file
-func (cg *ApiGenerator) parseFile(fileParser *parser.FileParser, filePath string, info os.FileInfo, err error) error {
-	if err != nil {
-		return err
-	}
-
-	if path.Ext(filePath) == ".go" {
-		if cg.checkFilter(filePath) {
-			if e := fileParser.ParseFile(filePath); e != nil {
-				fmt.Println("error", e.Error())
-			}
-		}
-	}
-	return nil
-}
-
-// Check file path filter
-func (cg *ApiGenerator) checkFilter(filePath string) bool {
-	if len(cg.pathFilters) == 0 {
-		return true
-	}
-
-	// Check the filters
-	for _, filter := range cg.pathFilters {
-		if strings.Contains(filePath, filter) {
-			return true
-		}
-	}
-
-	// Check yaaf-common
-	if strings.Contains(filePath, "/yaaf-common/") {
-		return true
-	}
-
-	return false
 }
 
 // Create HTML files

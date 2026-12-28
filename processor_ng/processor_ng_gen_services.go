@@ -4,45 +4,43 @@ import (
 	"bytes"
 	"fmt"
 	"log"
-	"os"
-	"path"
+	"path/filepath"
+	"sort"
 	"strings"
 	"text/template"
 
 	"github.com/go-yaaf/yaaf-code-gen/model"
-
-	. "github.com/go-yaaf/yaaf-code-gen/processor"
+	"github.com/go-yaaf/yaaf-code-gen/processor"
 )
 
 // region TS template Service Processor --------------------------------------------------------------------------------
 
 // Generate all services
-func (p *NgProcessor) handleTsServices() {
-	var serviceList []model.ServiceInfo
-	for _, pkg := range p.Model.Packages {
-		for _, service := range pkg.Services {
-			serviceList = append(serviceList, *service)
-		}
-	}
+func (p *NgProcessor) handleTsServices(flagEnums map[string]bool) error {
+	serviceList := p.Model.ListServices()
 
 	funcMap := template.FuncMap{
 		"toLowerCase":        strings.ToLower,
-		"toCamelCase":        toCamelCase,
-		"methodContent":      methodContent,
-		"handleMethodParams": handleMethodParams,
-		"addServiceImports":  addServiceImports,
+		"toCamelCase":        processor.ToCamelCase,
+		"escapeSingleQuote":  processor.EscapeTsSingleQuote,
+		"methodContent":      processor.BuildMethodContent,
+		"handleMethodParams": func(mi model.MethodInfo) string { return processor.BuildMethodParams(mi, flagEnums) },
+		"addServiceImports":  processor.BuildServiceImports,
 	}
 
-	folder := path.Join(p.Output, "services")
-	p.makeDir(folder)
+	folder := filepath.Join(p.Output, "services")
+	if err := p.EnsureDir(folder); err != nil {
+		return err
+	}
+
+	tp := processor.GetExternalTemplate("service", serviceTsTemplate, funcMap)
+	tmpl, err := template.New("base_service.ts.tpl").Funcs(tp.FuncMap).Parse(tp.Template)
+	if err != nil {
+		return fmt.Errorf("parsing service template: %w", err)
+	}
 
 	var list []string
-
-	tp := GetExternalTemplate("service", serviceTsTemplate, funcMap)
-	tmpl, _ := template.New("base_service.ts.tpl").Funcs(tp.FuncMap).Parse(tp.Template)
-
 	for _, service := range serviceList {
-
 		fName := service.Name
 		if len(service.TsName) > 0 {
 			fName = service.TsName
@@ -50,209 +48,53 @@ func (p *NgProcessor) handleTsServices() {
 
 		// fName may derive from the free-text @Service annotation; confine it to
 		// a safe, in-folder file name to prevent path traversal.
-		safeName := SanitizeName(fName)
+		safeName := processor.SanitizeName(fName)
 		if safeName == "" {
 			log.Printf("skipping service with unsafe name: %q", fName)
 			continue
 		}
 
 		var tpl bytes.Buffer
-		if err := tmpl.Execute(&tpl, service); err != nil {
-			log.Fatal("Error executing template [base_service.ts.tpl]: ", err)
+		if err := tmpl.Execute(&tpl, *service); err != nil {
+			return fmt.Errorf("executing service template for %q: %w", fName, err)
 		}
-		// Remove newlines
 		processedContent := p.TrimNewLines(tpl.String())
 
-		list = append(list, fName)
-
-		fileName, err := ConfinedJoin(folder, fmt.Sprintf("%s.ts", safeName))
-		if err != nil {
-			log.Printf("skipping service %q: %v", fName, err)
-			continue
+		if _, err := p.WriteConfinedFile(folder, safeName, ".ts", processedContent); err != nil {
+			return fmt.Errorf("writing service %q: %w", fName, err)
 		}
-		if f, err := os.Create(fileName); err != nil {
-			log.Fatal("Error creating file: ", fileName, err)
-		} else {
-			if _, err = f.WriteString(processedContent); err != nil {
-				log.Fatal("Error writing to file: ", fileName, err)
-			}
-			_ = f.Close()
-		}
+		list = append(list, safeName)
 	}
 
-	// Create the enums index file
-	p.generateIndexTs(list, folder)
+	return p.generateIndexTs(list, folder)
 }
 
 // Generate service exports
-func (p *NgProcessor) generateServicesExports() {
+func (p *NgProcessor) generateServicesExports() error {
 	var content []string
-	for _, pkg := range p.Model.Packages {
-		for sn := range pkg.Services {
-			content = append(content, sn)
-		}
+	for _, srv := range p.Model.ListServices() {
+		content = append(content, srv.Name)
 	}
 	if len(content) == 0 {
-		return
+		return nil
 	}
+	sort.Strings(content)
 
-	tmpl, _ := template.New("services.index.ts.tpl").Parse(servicesIndexTsTemplate)
-	fileName := path.Join(p.Output, "services.export.ts")
+	tmpl, err := template.New("services.index.ts.tpl").Parse(servicesIndexTsTemplate)
+	if err != nil {
+		return fmt.Errorf("parsing services.index.ts template: %w", err)
+	}
 
 	var tpl bytes.Buffer
 	if err := tmpl.Execute(&tpl, content); err != nil {
-		log.Fatal("Error executing template [services.index.ts.tpl]: ", err)
+		return fmt.Errorf("executing services.index.ts template: %w", err)
 	}
 
-	// Remove newlines
-	processedContent := p.TrimNewLines(tpl.String())
-
-	if f, err := os.Create(fileName); err != nil {
-		log.Fatal("Error creating file: ", fileName, err)
-	} else {
-		if _, err = f.WriteString(processedContent); err != nil {
-			log.Fatal("Error writing to file: ", fileName, err)
-		}
-		_ = f.Close()
+	fileName, err := processor.ConfinedJoin(p.Output, "services.export.ts")
+	if err != nil {
+		return err
 	}
-}
-
-// Build method content - invoke rest utils http call
-func methodContent(methodInfo model.MethodInfo) string {
-
-	url := methodInfo.Path
-	if url == "/" {
-		url = ""
-	}
-	queryParamArg := ""
-	content := ""
-	bodyParam := ", ''"
-	queryParam := ""
-
-	if methodInfo.BodyParam != nil {
-		bodyParam = fmt.Sprintf(", typeof %s === 'object' ? JSON.stringify(%s) : %s",
-			methodInfo.BodyParam.Json,
-			methodInfo.BodyParam.Json,
-			methodInfo.BodyParam.Json)
-	}
-
-	for _, param := range methodInfo.PathParams {
-		url = strings.Replace(
-			url,
-			fmt.Sprintf("{%s}", param.Json),
-			"${"+param.Json+"}",
-			-1)
-	}
-
-	for _, param := range methodInfo.QueryParams {
-		queryParam += fmt.Sprintf(
-			"    if (%s != null) { params.push(`%s=${encodeURIComponent(String(%s))}`); }\n",
-			param.Json,
-			param.Json,
-			param.Json)
-	}
-
-	if len(queryParam) > 0 {
-		content += fmt.Sprintf("const params = [];\n%s\n\t\t", queryParam)
-		queryParamArg = ", ...params"
-	}
-
-	if methodInfo.Method == "GET" || methodInfo.Method == "DELETE" {
-		bodyParam = ""
-	}
-
-	urlSuffix := url
-	if urlSuffix == "/" {
-		urlSuffix = ""
-	}
-
-	// Motty - create getUploadURL method
-	if methodInfo.IsFileUpload {
-		functionLine := fmt.Sprintf("return `${this.baseUrl}%s`;", urlSuffix)
-		return content + functionLine
-	}
-
-	// returnType := convertToTypeScript(methodInfo.ReturnClass)
-
-	returnType := methodInfo.GetTsReturnType()
-	functionLine := fmt.Sprintf(
-		"return this.rest.%s<%s>(`${this.baseUrl}%s`%s%s);",
-		strings.ToLower(methodInfo.Method),
-		returnType,
-		urlSuffix,
-		bodyParam,
-		queryParamArg,
-	)
-
-	// If the response is a stream, apply http.download
-	if methodInfo.Return.IsStream {
-		fileName := methodInfo.Context
-		if len(fileName) == 0 {
-			fileName = "export"
-		}
-		functionLine = fmt.Sprintf(
-			"return this.rest.download(`%s`,`${this.baseUrl}%s`%s%s);",
-			fileName,
-			url,
-			bodyParam,
-			queryParamArg,
-		)
-	}
-
-	// If the request is a stream, apply http.upload
-	if methodInfo.StreamsRequest {
-		functionLine = fmt.Sprintf(
-			"return this.rest.upload(%s,`${this.baseUrl}%s`%s);",
-			methodInfo.FileParam.Json,
-			url,
-			queryParamArg,
-		)
-	}
-
-	return content + functionLine
-}
-
-// Build method input parameters list
-func handleMethodParams(methodInfo model.MethodInfo) string {
-	p := ""
-
-	if methodInfo.FileParam != nil {
-		p += fmt.Sprintf("%s: %s, ", methodInfo.FileParam.Json, getTsType(methodInfo.FileParam.Type))
-	}
-	for _, param := range methodInfo.PathParams {
-		if param.IsArray {
-			p += fmt.Sprintf("%s?: %s[], ", param.Json, getTsType(param.Type))
-		} else {
-			p += fmt.Sprintf("%s?: %s, ", param.Json, getTsType(param.Type))
-		}
-	}
-	for _, param := range methodInfo.QueryParams {
-		if param.IsArray {
-			p += fmt.Sprintf("%s?: %s[], ", param.Json, getTsType(param.Type))
-		} else {
-			p += fmt.Sprintf("%s?: %s, ", param.Json, getTsType(param.Type))
-		}
-	}
-	if methodInfo.BodyParam != nil {
-		if methodInfo.BodyParam.IsArray {
-			p += fmt.Sprintf("%s?: %s[], ", methodInfo.BodyParam.Json, getTsType(methodInfo.BodyParam.Type))
-		} else {
-			p += fmt.Sprintf("%s?: %s, ", methodInfo.BodyParam.Json, getTsType(methodInfo.BodyParam.Type))
-		}
-	}
-
-	if len(p) > 0 {
-		p = p[0 : len(p)-2]
-	}
-	return p
-}
-
-func addServiceImports(service model.ServiceInfo) string {
-	output := ""
-	for className, _ := range service.Dependencies {
-		output += fmt.Sprintf("import { %s } from '../model';\n", className)
-	}
-	return output
+	return p.WriteFileChecked(fileName, p.TrimNewLines(tpl.String()))
 }
 
 // endregion
@@ -274,7 +116,7 @@ import { APP_CONFIG, AppConfig } from '../../config';
 export class {{.TsName}} {
 
   // URL to web api
-  private baseUrl = '{{.Path}}';
+  private baseUrl = '{{.Path | escapeSingleQuote}}';
 
   // Class constructor
   constructor(@Inject(APP_CONFIG) private config: AppConfig, private rest: RestUtils) {

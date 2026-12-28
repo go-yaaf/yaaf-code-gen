@@ -2,7 +2,9 @@ package model
 
 import (
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -12,7 +14,7 @@ import (
 type ServiceInfo struct {
 	TypeInfo
 	Path         string            // Service URI path
-	Methods      []*MethodInfo     // List of class fields
+	Methods      []*MethodInfo     // List of service methods
 	Dependencies map[string]string // List of dependencies (class->model)
 }
 
@@ -33,8 +35,6 @@ func NewServiceInfo(name string, doc ...string) *ServiceInfo {
 
 // Fill the dependencies map
 func (s *ServiceInfo) fillDependencies(mm *MetaModel) {
-
-	// Add dependencies for complex fields
 	for _, mi := range s.Methods {
 		// Check Path parameters
 		for _, pp := range mi.PathParams {
@@ -53,15 +53,16 @@ func (s *ServiceInfo) fillDependencies(mm *MetaModel) {
 		}
 
 		// Check Return parameter
-		if mi.ReturnType == nil {
-			return
-		} else {
+		if mi.ReturnType != nil {
 			s.addNodeDependencies(mi.ReturnType)
 		}
 	}
 }
 
 func (s *ServiceInfo) addNodeDependencies(node *TypeNode) {
+	if node == nil {
+		return
+	}
 	s.addDependency(node.Name)
 	for _, arg := range node.Args {
 		s.addNodeDependencies(arg)
@@ -74,35 +75,26 @@ func (s *ServiceInfo) addDependency(name string) {
 	}
 
 	// remove array mark
-	name = strings.Replace(name, "[]", "", -1)
+	name = strings.ReplaceAll(name, "[]", "")
+	name = strings.TrimSpace(name)
+	if len(name) == 0 {
+		return
+	}
 
-	if isNative, arr := isNativeType(name); isNative == false {
+	if isNative, arr := isNativeType(name); !isNative {
 		s.Dependencies[name] = arr
 	}
 }
 
 // Replace all aliases
-func (s *ServiceInfo) replaceAliases(pi *PackageInfo) {
-	// for every method
+func (s *ServiceInfo) replaceAliases(pi *PackageInfo, mm *MetaModel) {
 	for _, mi := range s.Methods {
-		// Replace Path parameters
-		//for _, pp := range mi.PathParams {
-		//	pp.Type = replaceClassNode(pp.Type, pi)
-		//}
-
-		// Replace Query parameters
-		//for _, qp := range mi.QueryParams {
-		//	qp.Type = replaceClassNode(qp.Type, pi)
-		//}
-
-		// Replace Body parameter
-		//if mi.BodyParam != nil {
-		//	mi.BodyParam.Type = replaceClassNode(mi.BodyParam.Type, pi)
-		//}
-
 		// Replace Return parameter
-		replaceTypeNode(mi.ReturnType, pi)
-		replaceClassNode(mi.ReturnClass, pi)
+		replaceTypeNode(mi.ReturnType, pi, mm)
+		mi.ReturnClass = replaceClassNode(mi.ReturnClass, pi, mm)
+		if mi.Return != nil {
+			mi.Return.Name = mi.ReturnClass
+		}
 	}
 }
 
@@ -124,47 +116,82 @@ func (s *ServiceInfo) Clone() *ServiceInfo {
 		return nil
 	}
 
-	// 1. Shallow copy all scalar fields at once
 	cloned := *s
-
-	for _, mi := range s.Methods {
-		cloned.Methods = append(cloned.Methods, mi.Clone())
+	cloned.TypeInfo = s.TypeInfo.clone()
+	if s.Methods != nil {
+		cloned.Methods = make([]*MethodInfo, len(s.Methods))
+		for i, mi := range s.Methods {
+			cloned.Methods[i] = mi.Clone()
+		}
 	}
+	cloned.Dependencies = maps.Clone(s.Dependencies)
 	return &cloned
 }
 
-// replaceClassNode will replace all aliases in a generic class string like EntityResponse<StringIntValue<int>>
-func replaceClassNode(class string, pi *PackageInfo) string {
-	// Split the generic class string into parts
-	parts := strings.FieldsFunc(class, func(r rune) bool {
-		return r == '<' || r == '>' || r == ','
-	})
-
-	// Replace each part with its alias if it exists
-	for i, part := range parts {
-		if alias, ok := pi.Aliases[strings.TrimSpace(part)]; ok {
-			parts[i] = alias
+func lookupAlias(name string, pi *PackageInfo, mm *MetaModel) (string, bool) {
+	if pi != nil {
+		if alias, ok := pi.Aliases[name]; ok {
+			return alias, true
 		}
 	}
-
-	// Rejoin the parts back into a generic class string
-	result := parts[0]
-	if len(parts) > 1 {
-		result += "<"
-		result += strings.Join(parts[1:], ", ")
-		result += ">"
+	if mm != nil {
+		for _, pkg := range mm.Packages {
+			if alias, ok := pkg.Aliases[name]; ok {
+				return alias, true
+			}
+		}
 	}
-	return result
+	return "", false
 }
 
-func replaceTypeNode(node *TypeNode, pi *PackageInfo) {
+// replaceClassNode replaces aliases in a generic class string like EntityResponse<StringIntValue<int>>
+// while preserving nested generic structure.
+func replaceClassNode(class string, pi *PackageInfo, mm *MetaModel) string {
+	trimmed := strings.TrimSpace(class)
+	if trimmed == "" {
+		return ""
+	}
+	node := NewTypeNode(trimmed)
+	if node == nil {
+		if alias, ok := lookupAlias(trimmed, pi, mm); ok {
+			return alias
+		}
+		return trimmed
+	}
+	replaceTypeNode(node, pi, mm)
+	return formatTypeNode(node)
+}
+
+func formatTypeNode(node *TypeNode) string {
+	if node == nil {
+		return ""
+	}
+	var b strings.Builder
+	if node.IsArray {
+		b.WriteString("[]")
+	}
+	b.WriteString(node.Name)
+	if len(node.Args) > 0 {
+		b.WriteByte('<')
+		for i, arg := range node.Args {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(formatTypeNode(arg))
+		}
+		b.WriteByte('>')
+	}
+	return b.String()
+}
+
+func replaceTypeNode(node *TypeNode, pi *PackageInfo, mm *MetaModel) {
 	if node == nil {
 		return
 	}
 	for _, arg := range node.Args {
-		replaceTypeNode(arg, pi)
+		replaceTypeNode(arg, pi, mm)
 	}
-	if returnClass, ok := pi.Aliases[node.Name]; ok {
+	if returnClass, ok := lookupAlias(node.Name, pi, mm); ok {
 		node.Name = returnClass
 	}
 }
@@ -200,63 +227,41 @@ func (m *MethodInfo) FullPath() string {
 // ReturnLink creates link to a complex object
 func (m *MethodInfo) ReturnLink() string {
 	if m.ReturnType == nil {
-		return fmt.Sprintf("#")
+		return "#"
 	}
 
 	if len(m.ReturnType.Args) == 0 {
 		return fmt.Sprintf("type_%s.html", m.ReturnType.Name)
-	} else {
-		return fmt.Sprintf("type_%s.html", m.ReturnType.Args[0].Name)
 	}
+	return fmt.Sprintf("type_%s.html", m.ReturnType.Args[0].Name)
 }
 
 // SetAction decompose action parameters (http verb + http path)
 func (m *MethodInfo) SetAction(action string) {
-	items := strings.Split(action, " ")
+	items := strings.Fields(action)
 	if len(items) > 1 {
-		m.Method = strings.TrimSpace(items[0])
-		m.Path = strings.TrimSpace(items[1])
+		m.Method = strings.ToUpper(items[0])
+		m.Path = items[1]
 	} else if len(items) == 1 {
 		m.Method = "GET"
-		m.Path = strings.TrimSpace(items[0])
+		m.Path = items[0]
 	}
 }
 
-// AddPathParam decompose path parameters (name | type |  description)
-func (m *MethodInfo) AddPathParam(params string) {
+func parseParam(params, paramType string) *ParamInfo {
 	items := strings.Split(params, "|")
-
 	if len(items) == 0 {
-		return
+		return nil
 	}
 
-	pi := NewParamInfo(strings.TrimSpace(items[0]))
-	pi.ParamType = "path"
-
-	if len(items) > 1 {
-		pi.Type = strings.TrimSpace(items[1])
-	}
-	if len(items) > 2 {
-		pi.Docs = append(pi.Docs, strings.TrimSpace(items[2]))
-	}
-	m.PathParams = append(m.PathParams, pi)
-}
-
-// AddQueryParam decompose query parameters (name | type |  description)
-func (m *MethodInfo) AddQueryParam(params string) {
-	items := strings.Split(params, "|")
-
-	if len(items) == 0 {
-		return
-	}
-
-	pi := NewParamInfo(strings.TrimSpace(items[0]))
-	pi.ParamType = "query"
+	name := strings.TrimSpace(items[0])
+	pi := NewParamInfo(name)
+	pi.ParamType = paramType
 
 	if len(items) > 1 {
 		pt := strings.TrimSpace(items[1])
 		if strings.HasPrefix(pt, "[]") {
-			pi.Type = pt[2:]
+			pi.Type = strings.TrimSpace(pt[2:])
 			pi.IsArray = true
 		} else {
 			pi.Type = pt
@@ -265,58 +270,50 @@ func (m *MethodInfo) AddQueryParam(params string) {
 	if len(items) > 2 {
 		pi.Docs = append(pi.Docs, strings.TrimSpace(items[2]))
 	}
-	m.QueryParams = append(m.QueryParams, pi)
+	return pi
 }
 
-// AddBodyParam decompose body parameter (name | type |  description)
+// AddPathParam decompose path parameters (name | type | description)
+func (m *MethodInfo) AddPathParam(params string) {
+	if pi := parseParam(params, "path"); pi != nil {
+		m.PathParams = append(m.PathParams, pi)
+	}
+}
+
+// AddQueryParam decompose query parameters (name | type | description)
+func (m *MethodInfo) AddQueryParam(params string) {
+	if pi := parseParam(params, "query"); pi != nil {
+		m.QueryParams = append(m.QueryParams, pi)
+	}
+}
+
+// AddBodyParam decompose body parameter (name | type | description)
 func (m *MethodInfo) AddBodyParam(params string) {
-	items := strings.Split(params, "|")
-
-	if len(items) == 0 {
-		return
+	if pi := parseParam(params, "body"); pi != nil {
+		m.BodyParam = pi
 	}
-
-	pi := NewParamInfo(strings.TrimSpace(items[0]))
-	pi.ParamType = "body"
-
-	if len(items) > 1 {
-		pi.Type = strings.TrimSpace(items[1])
-	}
-	if len(items) > 2 {
-		pi.Docs = append(pi.Docs, strings.TrimSpace(items[2]))
-	}
-	m.BodyParam = pi
 }
 
-// AddFileParam decompose file parameter (name | type |  description)
+// AddFileParam decompose file parameter (name | type | description)
 func (m *MethodInfo) AddFileParam(params string) {
-	items := strings.Split(params, "|")
-
-	if len(items) == 0 {
-		return
+	if pi := parseParam(params, "file"); pi != nil {
+		m.FileParam = pi
 	}
-
-	pi := NewParamInfo(strings.TrimSpace(items[0]))
-	pi.ParamType = "file"
-
-	if len(items) > 1 {
-		pi.Type = strings.TrimSpace(items[1])
-	}
-	if len(items) > 2 {
-		pi.Docs = append(pi.Docs, strings.TrimSpace(items[2]))
-	}
-	m.FileParam = pi
 }
 
 // SetUploadFunction decompose upload parameter
 func (m *MethodInfo) SetUploadFunction(name string) {
 	m.Name = name
+	m.TsName = SmallCaps(name)
 	m.IsFileUpload = true
 }
 
 func (m *MethodInfo) SetReturnType(returnClass string) {
 	m.ReturnClass = returnClass
 	if returnClass == "StreamContent" {
+		if m.Return == nil {
+			m.Return = NewClassInfo(returnClass)
+		}
 		m.Return.IsStream = true
 	}
 
@@ -338,14 +335,20 @@ func (m *MethodInfo) Clone() *MethodInfo {
 		return nil
 	}
 
-	// 1. Shallow copy all scalar fields at once
 	cloned := *m
-
-	for _, pi := range m.PathParams {
-		cloned.PathParams = append(cloned.PathParams, pi.Clone())
+	cloned.Docs = slices.Clone(m.Docs)
+	cloned.Headers = slices.Clone(m.Headers)
+	if m.PathParams != nil {
+		cloned.PathParams = make([]*ParamInfo, len(m.PathParams))
+		for i, pi := range m.PathParams {
+			cloned.PathParams[i] = pi.Clone()
+		}
 	}
-	for _, pi := range m.QueryParams {
-		cloned.QueryParams = append(cloned.QueryParams, pi.Clone())
+	if m.QueryParams != nil {
+		cloned.QueryParams = make([]*ParamInfo, len(m.QueryParams))
+		for i, pi := range m.QueryParams {
+			cloned.QueryParams[i] = pi.Clone()
+		}
 	}
 	cloned.BodyParam = m.BodyParam.Clone()
 	cloned.FileParam = m.FileParam.Clone()
@@ -415,20 +418,23 @@ func (p *ParamInfo) Clone() *ParamInfo {
 		return nil
 	}
 
-	// Shallow copy all scalar fields at once
 	cloned := *p
+	cloned.Docs = slices.Clone(p.Docs)
 	return &cloned
 }
 
 // Link creates link to a complex object
 func (p *ParamInfo) Link() string {
-	if ci := GetMetaModel().FindClass(p.Type); ci != nil {
-		return fmt.Sprintf("type_%s.html", ci.Name)
-	} else if ei := GetMetaModel().FindEnum(p.Type); ei != nil {
-		return fmt.Sprintf("type_%s.html", ei.Name)
-	} else {
-		return fmt.Sprintf("#%s", p.Type)
+	mm := GetMetaModel()
+	if mm != nil {
+		if ci := mm.FindClass(p.Type); ci != nil {
+			return fmt.Sprintf("type_%s.html", ci.Name)
+		}
+		if ei := mm.FindEnum(p.Type); ei != nil {
+			return fmt.Sprintf("type_%s.html", ei.Name)
+		}
 	}
+	return fmt.Sprintf("#%s", p.Type)
 }
 
 type TypeNode struct {
@@ -439,11 +445,11 @@ type TypeNode struct {
 
 func NewTypeNode(input string) *TypeNode {
 	p := newGenericsParser(input)
-	if node, err := p.parseType(); err != nil {
+	node, err := p.parseType(0)
+	if err != nil {
 		return nil
-	} else {
-		return node
 	}
+	return node
 }
 
 // Clone creates deep cloned object
@@ -452,11 +458,12 @@ func (t *TypeNode) Clone() *TypeNode {
 		return nil
 	}
 
-	// Shallow copy all scalar fields at once
 	cloned := *t
-
-	for _, arg := range t.Args {
-		cloned.Args = append(cloned.Args, arg.Clone())
+	if t.Args != nil {
+		cloned.Args = make([]*TypeNode, len(t.Args))
+		for i, arg := range t.Args {
+			cloned.Args[i] = arg.Clone()
+		}
 	}
 	return &cloned
 }
@@ -474,7 +481,7 @@ type ServiceGroup struct {
 func NewServiceGroup(name string, services ...*ServiceInfo) *ServiceGroup {
 	sg := &ServiceGroup{
 		Name: name,
-		List: make([]*ServiceInfo, 0),
+		List: make([]*ServiceInfo, 0, len(services)),
 	}
 	sg.List = append(sg.List, services...)
 	return sg
@@ -497,7 +504,7 @@ type ClassGroup struct {
 func NewClassGroup(name string, types ...*ClassInfo) *ClassGroup {
 	sg := &ClassGroup{
 		Name: name,
-		List: make([]*ClassInfo, 0),
+		List: make([]*ClassInfo, 0, len(types)),
 	}
 	sg.List = append(sg.List, types...)
 	return sg
@@ -520,7 +527,7 @@ type EnumGroup struct {
 func NewEnumsGroup(name string, enums ...*EnumInfo) *EnumGroup {
 	sg := &EnumGroup{
 		Name: name,
-		List: make([]*EnumInfo, 0),
+		List: make([]*EnumInfo, 0, len(enums)),
 	}
 	sg.List = append(sg.List, enums...)
 	return sg

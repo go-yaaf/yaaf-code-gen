@@ -3,93 +3,105 @@ package parser
 import (
 	"fmt"
 	"go/ast"
+	"reflect"
 	"strings"
 
 	"github.com/go-yaaf/yaaf-code-gen/model"
 )
 
-// Process class field
-func (p *FileParser) processClassField(field *ast.Field, ci *model.ClassInfo) *model.FieldInfo {
-
-	ignoreField := false
-
-	// Field has no name, it is inherited class
+// Process class field(s). A single ast.Field can declare multiple names (e.g. `A, B string`).
+func (p *FileParser) processClassField(field *ast.Field, ci *model.ClassInfo) []*model.FieldInfo {
+	// Field has no name, it is an embedded/inherited class
 	if len(field.Names) < 1 {
 		p.processInheritedClass(field, ci)
 		return nil
 	}
 
-	fi := &model.FieldInfo{
-		Name:      field.Names[0].Name,
-		FullName:  fmt.Sprintf("%s.%s", ci.Name, field.Names[0].Name),
-		TsName:    model.SmallCaps(field.Names[0].Name),
-		Json:      model.SmallCaps(field.Names[0].Name),
-		IsArray:   false,
-		IsComplex: false,
-	}
+	result := make([]*model.FieldInfo, 0, len(field.Names))
+	for _, ident := range field.Names {
+		fi := &model.FieldInfo{
+			Name:     ident.Name,
+			FullName: fmt.Sprintf("%s.%s", ci.Name, ident.Name),
+			TsName:   model.SmallCaps(ident.Name),
+			Json:     model.SmallCaps(ident.Name),
+			Docs:     make([]string, 0),
+		}
 
-	switch ft := field.Type.(type) {
+		p.processFieldType(fi, field.Type)
+
+		if field.Tag != nil {
+			p.processFieldTag(fi, ci, field.Tag.Value)
+		}
+
+		ignoreField := false
+		// Process inline comments
+		if field.Comment != nil {
+			if !p.processFieldComments(fi, ci, field.Comment.List) {
+				ignoreField = true
+			}
+		}
+
+		// Process upper documentation
+		if field.Doc != nil {
+			if !p.processFieldComments(fi, ci, field.Doc.List) {
+				ignoreField = true
+			}
+		}
+
+		if !ignoreField {
+			result = append(result, fi)
+		}
+	}
+	return result
+}
+
+// processFieldType populates fi's Type, TsType, Format, IsArray, IsComplex, and GenericTypes from an AST expression.
+func (p *FileParser) processFieldType(fi *model.FieldInfo, expr ast.Expr) {
+	switch ft := expr.(type) {
 	case *ast.Ident:
 		p.processFieldTypeIdent(fi, ft)
 	case *ast.SelectorExpr:
 		p.processFieldTypeIdent(fi, ft.Sel)
+	case *ast.StarExpr:
+		p.processFieldType(fi, ft.X)
 	case *ast.ArrayType:
 		p.processFieldTypeArray(fi, ft)
 	case *ast.MapType:
 		p.processFieldTypeMap(fi, ft)
 	case *ast.IndexExpr:
 		p.processFieldTypeGeneric(fi, ft)
+	case *ast.IndexListExpr:
+		p.processFieldTypeGenerics(fi, ft)
+	case *ast.InterfaceType:
+		fi.Type = "any"
+		fi.TsType = "any"
+		fi.IsComplex = true
 	default:
-		err := fmt.Errorf("error: [%s.%s]: field type is not of type *ast.Ident or *ast.ArrayType", ci.Name, fi.Name)
-		panic(err)
-	}
-
-	if field.Tag != nil {
-		p.processFieldTag(fi, ci, field.Tag.Value)
-	}
-
-	// Process inline comments
-	if field.Comment != nil {
-		if !p.processFieldComments(fi, ci, field.Comment.List) {
-			ignoreField = true
-		}
-	}
-
-	// Process upper documentation
-	if field.Doc != nil {
-		if !p.processFieldComments(fi, ci, field.Doc.List) {
-			ignoreField = true
-		}
-	}
-
-	if ignoreField {
-		return nil
-	} else {
-		return fi
+		fi.Type = "any"
+		fi.TsType = "any"
+		fi.IsComplex = true
 	}
 }
 
 // If class has field with no name, it is inherited class
 func (p *FileParser) processInheritedClass(field *ast.Field, ci *model.ClassInfo) {
-
 	ci.IsExtend = true
 
-	// safe type cast
-	switch ft := field.Type.(type) {
+	ft := field.Type
+	if star, ok := ft.(*ast.StarExpr); ok {
+		ft = star.X
+	}
+	switch t := ft.(type) {
 	case *ast.Ident:
-		ci.BaseClass = ft.Name
+		ci.BaseClass = t.Name
 	case *ast.SelectorExpr:
-		ci.BaseClass = ft.Sel.Name
-	default:
-		//fmt.Println("error: field type is not of type *ast.ArrayType")
+		ci.BaseClass = t.Sel.Name
 	}
 }
 
-// Process field comments and extract tags to enrich class and field metadata. The following tags are expected:
-// @InheritFrom: - the field type is the parent class
-// @Json: - the json name of the field
+// Process field comments and extract tags to enrich class and field metadata.
+// Returns false when the field itself should be excluded (e.g. @InheritFrom).
 func (p *FileParser) processFieldComments(fi *model.FieldInfo, ci *model.ClassInfo, comments []*ast.Comment) bool {
-
 	for _, comment := range comments {
 		line := p.trimComment(comment.Text)
 		if len(line) == 0 {
@@ -124,27 +136,17 @@ func (p *FileParser) processFieldComments(fi *model.FieldInfo, ci *model.ClassIn
 	return true
 }
 
-// Process field comments and extract tags to enrich class and field metadata. The following tags are expected:
-// @InheritFrom: - the field type is the parent class
-// @Json: - the json name of the field
+// Process Go struct tags (e.g. `json:"user_id,omitempty" db:"user_id"`).
 func (p *FileParser) processFieldTag(fi *model.FieldInfo, ci *model.ClassInfo, tag string) {
-	items := strings.Split(tag, ":")
-	if len(items) != 2 {
+	raw := strings.TrimSpace(strings.Trim(tag, "`"))
+	jsonTag := reflect.StructTag(raw).Get("json")
+	if jsonTag == "" {
 		return
 	}
-	key := strings.ReplaceAll(items[0], "`", "")
-	key = strings.ReplaceAll(key, "\"", "")
-
-	val := strings.ReplaceAll(items[1], "`", "")
-	val = strings.ReplaceAll(val, "\"", "")
-	val = strings.ReplaceAll(val, "omitempty", "")
-	val = strings.ReplaceAll(val, ",", "")
-	val = strings.TrimSpace(val)
-
-	if key == "json" {
-		if val != "-" {
-			fi.Json = val
-		}
+	name, _, _ := strings.Cut(jsonTag, ",")
+	name = strings.TrimSpace(name)
+	if name != "" && name != "-" {
+		fi.Json = name
 	}
 }
 
@@ -155,21 +157,10 @@ func (p *FileParser) processFieldTypeIdent(fi *model.FieldInfo, ft *ast.Ident) {
 
 	// Set default format
 	switch fi.Type {
-	case "double":
+	case "double", "float", "float32", "float64":
 		fi.Format = "decimal"
-		break
-	case "float":
-		fi.Format = "decimal"
-		break
-	case "float32":
-		fi.Format = "decimal"
-		break
-	case "float64":
-		fi.Format = "decimal"
-		break
 	case "Timestamp":
 		fi.Format = "datetime"
-		break
 	}
 	fi.IsComplex = !(fi.TsType == "number" || fi.TsType == "string" || fi.TsType == "boolean")
 }
@@ -177,236 +168,125 @@ func (p *FileParser) processFieldTypeIdent(fi *model.FieldInfo, ft *ast.Ident) {
 // process array type
 func (p *FileParser) processFieldTypeArray(fi *model.FieldInfo, arrType *ast.ArrayType) {
 	fi.IsArray = true
-	switch fieldType := arrType.Elt.(type) {
-	case *ast.Ident:
-		p.processFieldTypeIdent(fi, fieldType)
-	case *ast.SelectorExpr:
-		p.processFieldTypeIdent(fi, fieldType.Sel)
-	case *ast.IndexExpr:
-		if tmplType, ok := fieldType.X.(*ast.Ident); ok {
-			p.processFieldTypeIdent(fi, tmplType)
-			p.processFieldTypeGeneric(fi, fieldType)
-		} else {
-			//fmt.Println("processFieldTypeArray: error processing type", fi.Name)
-		}
-	case *ast.StarExpr:
-		if tmplType, ok := fieldType.X.(*ast.Ident); ok {
-			p.processFieldTypeIdent(fi, tmplType)
-		}
-	case *ast.IndexListExpr:
-		fi.TsType = "any"
-		fi.Type = "any"
-		fi.IsArray = true
-		if tmplType, ok := fieldType.X.(*ast.Ident); ok {
-			p.processFieldTypeIdent(fi, tmplType)
-			p.processFieldTypeGenerics(fi, fieldType)
-		}
-		if tmplType, ok := fieldType.X.(*ast.SelectorExpr); ok {
-			p.processFieldTypeIdent(fi, tmplType.Sel)
-			p.processFieldTypeGenerics(fi, fieldType)
-		}
-	default:
-		//fmt.Println("processFieldTypeArray error: field type of", fi.Name)
-	}
+	p.processFieldType(fi, arrType.Elt)
+	fi.IsArray = true
 }
 
-// process array type
+// process map type
 func (p *FileParser) processFieldTypeMap(fi *model.FieldInfo, mapType *ast.MapType) {
-	keyName := ""
-	valName := ""
+	fi.Type = "Json"
+	fi.TsType = model.GetTsType(fi.Type)
+	fi.IsComplex = true
+}
 
-	if keyType, ok := mapType.Key.(*ast.Ident); ok {
-		keyName = keyType.Name
-	}
-
-	if valType, ok := mapType.Value.(*ast.Ident); ok {
-		valName = valType.Name
-	} else {
-		valName = "any"
-	}
-
-	if keyName == "string" && valName == "any" {
-		fi.Type = "Json"
-		fi.TsType = model.GetTsType(fi.Type)
-	} else if keyName == "string" && valName == "intefrace{}" {
-		fi.Type = "Json"
-		fi.TsType = model.GetTsType(fi.Type)
-	} else {
-		//fi.Type = fmt.Sprintf("map[%s]%s", keyName, valName)
-		//tsKey := model.GetTsType(keyName)
-		//tsVal := model.GetTsType(valName)
-		//fi.TsType = fmt.Sprintf("Record<%s,%s>", tsKey, tsVal)
-		fi.Type = "Json"
-		fi.TsType = model.GetTsType(fi.Type)
+func exprBaseName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.SelectorExpr:
+		return t.Sel.Name
+	case *ast.StarExpr:
+		return exprBaseName(t.X)
+	case *ast.InterfaceType:
+		return "any"
+	default:
+		return ""
 	}
 }
 
-// process generic type in the form ox X[ind1, ind2, ...]
+// formatGenericExpr returns canonical Go-style and TS-style strings for a type expression inside generics.
+func (p *FileParser) formatGenericExpr(fi *model.FieldInfo, expr ast.Expr) (canon string, ts string) {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		p.addFieldGenericTypes(fi, "", t.Name)
+		return t.Name, model.GetTsType(t.Name)
+	case *ast.SelectorExpr:
+		p.addFieldGenericTypes(fi, "", t.Sel.Name)
+		return t.Sel.Name, model.GetTsType(t.Sel.Name)
+	case *ast.StarExpr:
+		return p.formatGenericExpr(fi, t.X)
+	case *ast.ArrayType:
+		c, tsInner := p.formatGenericExpr(fi, t.Elt)
+		return "[]" + c, tsInner + "[]"
+	case *ast.InterfaceType:
+		return "any", "any"
+	case *ast.MapType:
+		return "Json", model.GetTsType("Json")
+	case *ast.IndexExpr:
+		xName := exprBaseName(t.X)
+		if xName == "" {
+			return "any", "any"
+		}
+		p.addFieldGenericTypes(fi, xName, xName)
+		cArg, tsArg := p.formatGenericExpr(fi, t.Index)
+		return fmt.Sprintf("%s[%s]", xName, cArg), fmt.Sprintf("%s<%s>", model.GetTsType(xName), tsArg)
+	case *ast.IndexListExpr:
+		xName := exprBaseName(t.X)
+		if xName == "" {
+			return "any", "any"
+		}
+		p.addFieldGenericTypes(fi, xName, xName)
+		cArgs := make([]string, 0, len(t.Indices))
+		tsArgs := make([]string, 0, len(t.Indices))
+		for _, ind := range t.Indices {
+			cArg, tsArg := p.formatGenericExpr(fi, ind)
+			cArgs = append(cArgs, cArg)
+			tsArgs = append(tsArgs, tsArg)
+		}
+		return fmt.Sprintf("%s[%s]", xName, strings.Join(cArgs, ", ")), fmt.Sprintf("%s<%s>", model.GetTsType(xName), strings.Join(tsArgs, ", "))
+	default:
+		return "any", "any"
+	}
+}
+
+// process generic type in the form of X[ind]
 func (p *FileParser) processFieldTypeGeneric(fi *model.FieldInfo, genType *ast.IndexExpr) {
-
-	xName := ""
-	idxName := ""
-
-	// Extract x value
-	switch xType := genType.X.(type) {
-	case *ast.Ident:
-		xName = xType.Name
-	case *ast.SelectorExpr:
-		xName = xType.Sel.Name
-	default:
-		err := fmt.Errorf("processFieldTypeGeneric: the X value of the type %s is not *ast.Ident | *ast.SelectorExpr", fi.Name)
-		panic(err)
+	xName := exprBaseName(genType.X)
+	if xName == "" {
+		fi.Type = "any"
+		fi.TsType = "any"
+		fi.IsComplex = true
+		return
 	}
 
-	// Extract index value
-	switch idxType := genType.Index.(type) {
-	case *ast.Ident:
-		idxName = idxType.Name
-	case *ast.SelectorExpr:
-		idxName = idxType.Sel.Name
-	default:
-		err := fmt.Errorf("processFieldTypeGeneric: the index value of the type %s is not *ast.Ident | *ast.SelectorExpr", fi.Name)
-		panic(err)
-	}
-
+	idxCanon, idxTs := p.formatGenericExpr(fi, genType.Index)
 	tsName := model.GetTsType(xName)
-	tsIndex := model.GetTsType(idxName)
 
-	fi.Type = fmt.Sprintf("%s[%s]", xName, idxName)
-	fi.TsType = fmt.Sprintf("%s<%s>", tsName, tsIndex)
+	fi.Type = fmt.Sprintf("%s[%s]", xName, idxCanon)
+	fi.TsType = fmt.Sprintf("%s<%s>", tsName, idxTs)
 	fi.IsGeneric = true
-	fi.GenericTypes = append(fi.GenericTypes, model.StringKeyValue{Key: "", Value: idxName})
+	fi.IsComplex = true
 }
 
-// process generic type in the form ox X[ind1, ind2, ...]
-func (p *FileParser) processFieldTypeGenericNew(fi *model.FieldInfo, genType *ast.IndexExpr) {
-
-	xName := ""
-
-	// Extract X name
-	switch xType := genType.X.(type) {
-	case *ast.Ident:
-		xName = xType.Name
-	case *ast.SelectorExpr:
-		xName = xType.Sel.Name
-	default:
-		err := fmt.Errorf("processFieldTypeGeneric: the X value of the type %s is not *ast.Ident | *ast.SelectorExpr", fi.Name)
-		panic(err)
-	}
-
-	// Extract ident value
-	var ident *ast.Ident = nil
-
-	switch xType := genType.Index.(type) {
-	case *ast.Ident:
-		ident = xType
-	case *ast.SelectorExpr:
-		ident = xType.Sel
-	default:
-		err := fmt.Errorf("processFieldTypeGeneric: the X value of the type %s is not *ast.Ident | *ast.SelectorExpr", fi.Name)
-		panic(err)
-	}
-
-	tsName := model.GetTsType(ident.Name)
-	switch decl := ident.Obj.Decl.(type) {
-	case *ast.Field:
-		fi.GenericTypes = append(fi.GenericTypes, model.StringKeyValue{Key: decl.Type.(*ast.Ident).Name, Value: xName})
-	case *ast.TypeSpec:
-		for _, fl := range decl.TypeParams.List {
-			fi.GenericTypes = append(fi.GenericTypes, model.StringKeyValue{Key: fl.Names[0].Name, Value: fl.Type.(*ast.Ident).Name})
-		}
-	default:
-		err := fmt.Errorf("processFieldTypeGeneric: the ident.Obj.Decl value of the type %s is not *ast.Field | *ast.TypeSpec", fi.Name)
-		panic(err)
-	}
-	fi.Type = fmt.Sprintf("%s[%s]", ident.Name, fi.GetGenericsIndicesList())
-	fi.TsType = fmt.Sprintf("%s<%s>", tsName, p.getTsGenericsIndicesList(fi))
-	fi.IsGeneric = true
-}
-
-// Get TS generics list
-func (p *FileParser) getTsGenericsIndicesList(f *model.FieldInfo) string {
-	list := make([]string, 0)
-	for _, svk := range f.GenericTypes {
-
-		tsType := model.GetTsType(svk.Value)
-		ind := fmt.Sprintf("%s %s", svk.Key, tsType)
-		list = append(list, ind)
-	}
-	return strings.Join(list, ",")
-}
-
-// process generic type in the form ox X[ind1, ind2, ...]
+// process generic type in the form of X[ind1, ind2, ...]
 func (p *FileParser) processFieldTypeGenerics(fi *model.FieldInfo, genTypes *ast.IndexListExpr) {
-
-	xName := ""
-
-	// Extract x value
-	switch xType := genTypes.X.(type) {
-	case *ast.Ident:
-		xName = xType.Name
-	case *ast.SelectorExpr:
-		xName = xType.Sel.Name
-	default:
-		err := fmt.Errorf("processFieldTypeGeneric: the X value of the type %s is not *ast.Ident | *ast.SelectorExpr", fi.Name)
-		panic(err)
+	xName := exprBaseName(genTypes.X)
+	if xName == "" {
+		fi.Type = "any"
+		fi.TsType = "any"
+		fi.IsComplex = true
+		return
 	}
 
-	idxNames := make([]string, 0)
-	tsIndexes := make([]string, 0)
-
-	// Extract index values
+	idxNames := make([]string, 0, len(genTypes.Indices))
+	tsIndexes := make([]string, 0, len(genTypes.Indices))
 	for _, ind := range genTypes.Indices {
-		switch idxType := ind.(type) {
-		case *ast.Ident:
-			idxNames = append(idxNames, idxType.Name)
-			tsIndexes = append(tsIndexes, model.GetTsType(idxType.Name))
-			p.addFieldGenericTypes(fi, "", idxType.Name)
-		case *ast.SelectorExpr:
-			idxNames = append(idxNames, idxType.Sel.Name)
-			tsIndexes = append(tsIndexes, model.GetTsType(idxType.Sel.Name))
-			p.addFieldGenericTypes(fi, "", idxType.Sel.Name)
-		case *ast.IndexListExpr:
-			xname := idxType.X.(*ast.Ident).Name
-			xList := make([]string, 0)
-			tsList := make([]string, 0)
-			for _, xind := range idxType.Indices {
-				switch xidxType := xind.(type) {
-				case *ast.Ident:
-					xList = append(xList, xidxType.Name)
-					tsList = append(tsList, model.GetTsType(xidxType.Name))
-				case *ast.SelectorExpr:
-					xList = append(xList, xidxType.Sel.Name)
-					tsList = append(tsList, model.GetTsType(xidxType.Sel.Name))
-				}
-			}
-
-			canon := fmt.Sprintf("%s[%s]", xname, strings.Join(xList, ","))
-			tsCanon := fmt.Sprintf("%s<%s>", xname, strings.Join(tsList, ","))
-
-			idxNames = append(idxNames, canon)
-			tsIndexes = append(tsIndexes, tsCanon)
-			p.addFieldGenericTypes(fi, xname, xname)
-		default:
-			err := fmt.Errorf("processFieldTypeGeneric: the index value of the type %s is not *ast.Ident | *ast.SelectorExpr", fi.Name)
-			panic(err)
-		}
+		cArg, tsArg := p.formatGenericExpr(fi, ind)
+		idxNames = append(idxNames, cArg)
+		tsIndexes = append(tsIndexes, tsArg)
 	}
 
 	tsName := model.GetTsType(xName)
-	idxNameList := strings.Join(idxNames, ", ")
-	tsIndexList := strings.Join(tsIndexes, ", ")
-
-	fi.Type = fmt.Sprintf("%s[%s]", xName, idxNameList)
-	fi.TsType = fmt.Sprintf("%s<%s>", tsName, tsIndexList)
+	fi.Type = fmt.Sprintf("%s[%s]", xName, strings.Join(idxNames, ", "))
+	fi.TsType = fmt.Sprintf("%s<%s>", tsName, strings.Join(tsIndexes, ", "))
 	fi.IsGeneric = true
+	fi.IsComplex = true
 }
 
 // Add only complex type to generics list, ignore primitive types
 func (p *FileParser) addFieldGenericTypes(fi *model.FieldInfo, name, idxType string) {
-	if _, ok := goPrimitiveTypes[idxType]; ok {
+	if model.IsPrimitiveType(idxType) {
 		return
-	} else {
-		fi.GenericTypes = append(fi.GenericTypes, model.StringKeyValue{Key: name, Value: idxType})
 	}
+	fi.GenericTypes = append(fi.GenericTypes, model.StringKeyValue{Key: name, Value: idxType})
 }

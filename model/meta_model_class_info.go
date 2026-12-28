@@ -1,7 +1,8 @@
 package model
 
 import (
-	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -58,7 +59,6 @@ func (ci *ClassInfo) GetField(fName string) *FieldInfo {
 
 // Fill the dependencies map
 func (ci *ClassInfo) fillDependencies(mm *MetaModel) {
-
 	// Add dependencies for complex fields
 	for _, fi := range ci.Fields {
 		if ci.isGenericFieldType(fi.Type) {
@@ -75,9 +75,30 @@ func (ci *ClassInfo) fillDependencies(mm *MetaModel) {
 	if len(ci.BaseClass) > 0 {
 		ci.Dependencies[ci.BaseClass] = ""
 	}
+
+	// Never emit a self-import for recursive types.
+	delete(ci.Dependencies, ci.Name)
 }
 
 func (ci *ClassInfo) fillFieldDependencies(fieldType string, fieldTsType string) {
+	fieldType = strings.TrimSpace(fieldType)
+	fieldTsType = strings.TrimSpace(fieldTsType)
+	if fieldType == "" || fieldTsType == "" {
+		return
+	}
+	if strings.HasPrefix(fieldType, "[]") {
+		inner := strings.TrimPrefix(fieldType, "[]")
+		if ci.isGenericFieldType(inner) {
+			ci.fillGenericFieldDependencies(inner)
+			return
+		}
+		fieldType = inner
+		if strings.HasSuffix(fieldTsType, "[]") {
+			fieldTsType = strings.TrimSuffix(fieldTsType, "[]")
+		} else if fieldTsType == "" {
+			fieldTsType = GetTsType(inner)
+		}
+	}
 	isNative, arr := isNativeType(fieldType)
 	if !isNative && !ci.isGenericClassIndex(fieldType) {
 		ci.Dependencies[fieldTsType] = arr
@@ -85,27 +106,60 @@ func (ci *ClassInfo) fillFieldDependencies(fieldType string, fieldTsType string)
 }
 
 func (ci *ClassInfo) fillGenericFieldDependencies(fieldType string) {
-
-	if strings.HasPrefix(fieldType, "map[") {
-		fieldType = strings.ReplaceAll(fieldType, "map[", "")
-		fieldType = strings.ReplaceAll(fieldType, "]", "[")
-		fieldType = fmt.Sprintf("%s]", fieldType)
+	fieldType = strings.TrimSpace(fieldType)
+	for strings.HasPrefix(fieldType, "[]") {
+		fieldType = strings.TrimSpace(strings.TrimPrefix(fieldType, "[]"))
 	}
 
-	// Extract type and index
-	start := strings.Index(fieldType, "[")
-	//end := strings.Index(fieldType, "]")
+	if strings.HasPrefix(fieldType, "map[") {
+		start := strings.IndexByte(fieldType, '[')
+		end := findMatchingDelimiter(fieldType, start, '[', ']')
+		if start < 0 || end < 0 {
+			return
+		}
+		keyType := strings.TrimSpace(fieldType[start+1 : end])
+		valType := strings.TrimSpace(fieldType[end+1:])
+		if ci.isGenericFieldType(keyType) {
+			ci.fillGenericFieldDependencies(keyType)
+		} else {
+			ci.fillFieldDependencies(keyType, GetTsType(keyType))
+		}
+		if ci.isGenericFieldType(valType) {
+			ci.fillGenericFieldDependencies(valType)
+		} else {
+			ci.fillFieldDependencies(valType, GetTsType(valType))
+		}
+		return
+	}
 
-	xType := fieldType[0:start]
-	xTsType := GetTsType(xType)
-	ci.fillFieldDependencies(xType, xTsType)
+	start := strings.IndexByte(fieldType, '[')
+	if start < 0 {
+		ci.fillFieldDependencies(fieldType, GetTsType(fieldType))
+		return
+	}
+	if start == 0 {
+		return
+	}
+	xType := strings.TrimSpace(fieldType[:start])
+	ci.fillFieldDependencies(xType, GetTsType(xType))
 
-	//yType := fieldType[start+1 : end]
-	//yTsType := GetTsType(yType)
-	//ci.fillFieldDependencies(yType, yTsType)
+	end := findMatchingDelimiter(fieldType, start, '[', ']')
+	if end > start+1 {
+		for _, arg := range splitTopLevelArgs(fieldType[start+1 : end]) {
+			arg = strings.TrimSpace(arg)
+			if arg == "" {
+				continue
+			}
+			if ci.isGenericFieldType(arg) {
+				ci.fillGenericFieldDependencies(arg)
+			} else {
+				ci.fillFieldDependencies(arg, GetTsType(arg))
+			}
+		}
+	}
 }
 
-// Check if the field type is not part of the generic type list
+// Check if the field type is part of the generic type list
 func (ci *ClassInfo) isGenericClassIndex(fieldType string) bool {
 	for _, g := range ci.GenericTypes {
 		if g.Key == fieldType {
@@ -125,17 +179,16 @@ func (ci *ClassInfo) Clone() *ClassInfo {
 		return nil
 	}
 
-	// 1. Shallow copy all scalar fields at once
 	cloned := *ci
-
-	for _, fi := range ci.Fields {
-		cloned.Fields = append(cloned.Fields, fi.Clone())
+	cloned.TypeInfo = ci.TypeInfo.clone()
+	if ci.Fields != nil {
+		cloned.Fields = make([]*FieldInfo, len(ci.Fields))
+		for i, fi := range ci.Fields {
+			cloned.Fields[i] = fi.Clone()
+		}
 	}
-
-	for _, svk := range ci.GenericTypes {
-		cloned.GenericTypes = append(cloned.GenericTypes, StringKeyValue{Key: svk.Key, Value: svk.Value})
-	}
-
+	cloned.GenericTypes = slices.Clone(ci.GenericTypes)
+	cloned.Dependencies = maps.Clone(ci.Dependencies)
 	return &cloned
 }
 

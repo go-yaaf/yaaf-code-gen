@@ -19,7 +19,7 @@ const TYPE_TMPL = `
             <h3 class="text-xs font-semibold text-slate-400 uppercase tracking-wider my-4">{{.Name}}</h3>
             <ul class="space-y-1 text-sm">
 				{{range .List}}
-                    <a href="type_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a>
+                    <li><a href="type_{{.Name}}.html" class="block py-1 px-1.5 rounded text-gray-300 font-medium hover:text-white">{{.Name}}</a></li>
 				{{end}}
             </ul>
 			{{end}}
@@ -68,22 +68,19 @@ const FIELDS_TMPL = `
 				<td class="align-text-top font-mono text-emerald-400 py-2">{{.Name}}</td>
 				<td class="px-6 align-text-top font-mono text-blue-200">
 				{{if .IsGeneric}}
-					{{if .IsComplex}}
-						<span class="text-gray-200">{{.Type}}</a>
-					{{ else }}
-						<span class="text-gray-200">{{.Type}}</a>
-					{{end}}
+					<span class="text-gray-200">{{.Type}}</span>
 				{{else if .IsComplex}}
                     <a href="type_{{.Type}}.html" class="text-gray-200 hover:text-white">{{.Type}}{{if .IsArray}}[]{{end}}</a>
-				{{ else }}
-                    <span class="text-gray-200">{{.Type}}{{if .IsArray}}[]{{end}}</a>
+				{{else}}
+                    <span class="text-gray-200">{{.Type}}{{if .IsArray}}[]{{end}}</span>
 				{{end}}
+				</td>
 				<td class="align-text-top">
 					{{range .Docs}}
 						<span class="text-gray-100 leading-relaxed text-base mb-2">{{.}}</span><br>
 					{{end}}
 				</td>
-			<tr>
+			</tr>
 			{{end}}
 		</tbody>
 	</table>

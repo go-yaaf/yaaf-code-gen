@@ -4,51 +4,51 @@ import (
 	"fmt"
 	"html/template"
 	"log"
-	"os"
-	"path"
 
-	. "github.com/go-yaaf/yaaf-code-gen/model"
+	"github.com/go-yaaf/yaaf-code-gen/model"
+	"github.com/go-yaaf/yaaf-code-gen/processor"
 )
 
 // Generate enums index file
-func (p *HtmlProcessor) generateEnumsIndexHtml(root *template.Template) {
-
-	fileName := path.Join(p.Output, "enums.html")
-
-	data := NewTemplateData(p.ApiName, p.ApiVersion)
-	data.EnumList = p.Model.ListEnums()
-
-	if f, err := os.Create(fileName); err != nil {
-		log.Fatal("Error creating file: ", fileName, err)
-	} else if err = root.ExecuteTemplate(f, "ENUMS_TMPL", data); err != nil {
-		panic(err)
-	} else {
-		_ = f.Close()
+func (p *HtmlProcessor) generateEnumsIndexHtml(root *template.Template, enumList []*model.EnumInfo) error {
+	fileName, err := processor.ConfinedJoin(p.Output, "enums.html")
+	if err != nil {
+		return err
 	}
+
+	data := model.NewTemplateData(p.ApiName, p.ApiVersion)
+	data.EnumList = enumList
+
+	return p.writeTemplate(root, fileName, "ENUMS_TMPL", data)
 }
 
-// Generate services documentation files
-func (p *HtmlProcessor) generateEnumsHtml(root *template.Template) {
-
-	// Create the index
-	p.generateEnumsIndexHtml(root)
-
-	// create each type
+// Generate enums documentation files
+func (p *HtmlProcessor) generateEnumsHtml(root *template.Template) error {
 	list := p.Model.ListEnums()
+
+	if err := p.generateEnumsIndexHtml(root, list); err != nil {
+		return err
+	}
+
 	for _, enumInfo := range list {
+		safeName := processor.SanitizeName(enumInfo.Name)
+		if safeName == "" {
+			log.Printf("skipping enum with unsafe name: %q", enumInfo.Name)
+			continue
+		}
+		fileName, err := processor.ConfinedJoin(p.Output, fmt.Sprintf("type_%s.html", safeName))
+		if err != nil {
+			log.Printf("skipping enum %q: %v", enumInfo.Name, err)
+			continue
+		}
 
-		fileName := path.Join(p.Output, fmt.Sprintf("type_%s.html", enumInfo.Name))
-
-		data := NewTemplateData(p.ApiName, p.ApiVersion)
-		data.EnumList = p.Model.ListEnums()
+		data := model.NewTemplateData(p.ApiName, p.ApiVersion)
+		data.EnumList = list
 		data.EnumInfo = enumInfo
 
-		if f, err := os.Create(fileName); err != nil {
-			log.Fatal("Error creating file: ", fileName, err)
-		} else if err = root.ExecuteTemplate(f, "ENUM_TMPL", data); err != nil {
-			panic(err)
-		} else {
-			_ = f.Close()
+		if err := p.writeTemplate(root, fileName, "ENUM_TMPL", data); err != nil {
+			return err
 		}
 	}
+	return nil
 }
